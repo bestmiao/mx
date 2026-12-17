@@ -25,8 +25,8 @@
 # 仓库路径设计（bestmiao/mx 仓库根目录，脚本拉 main 分支 tarball 编译所选核心）：
 #   server/install-mx.sh 本脚本
 #   evo/                            MX 核心（go build ./server）
-#   ssplus/                         SS 核心（go build ./cmd/ssplus）
-#   vlessplus/                      VLESS Reality 核心（go build ./cmd/vlessplus）
+#   ss/                             SS 核心（go build ./cmd/ss）
+#   vless/                          VLESS Reality 核心（go build ./cmd/vless）
 #   所选协议源码目录不在仓库里时直接报错并指明缺哪个路径，不装半成品。
 # 特性（MX 沿用旧版）：伪装网站 + 防主动探测 + 报到信任 + 防爆破 + MTU 修复，
 #   见 evo/server 源码；重装同一协议沿用旧账号/密码/PSK/UUID/密钥，节点不失效；
@@ -34,15 +34,20 @@
 set -euo pipefail
 
 BIN=${MX_BIN:-${PX_BIN:-/usr/local/bin/px-node-server}}
-SS_BIN=${MX_SS_BIN:-${PX_SS_BIN:-/usr/local/bin/ssplus-server}}
-VL_BIN=${MX_VL_BIN:-${PX_VL_BIN:-/usr/local/bin/vlessplus-server}}
+SS_BIN=${MX_SS_BIN:-${PX_SS_BIN:-/usr/local/bin/ss-server}}
+VL_BIN=${MX_VL_BIN:-${PX_VL_BIN:-/usr/local/bin/vless-server}}
+# 旧版（plus 时代）服务/二进制名：重装时自动迁移清理，凭据沿用
+OLD_SS_BIN=/usr/local/bin/ssplus-server
+OLD_VL_BIN=/usr/local/bin/vlessplus-server
 CFG_DIR=${MX_CFG_DIR:-${PX_CFG_DIR:-/usr/local/etc/px-node}}
 ENV_FILE=$CFG_DIR/node.env
 SS_ENV_FILE=$CFG_DIR/ss.env
 VL_ENV_FILE=$CFG_DIR/vless.env
 SVC=px-node
-SS_SVC=ssplus
-VL_SVC=vlessplus
+SS_SVC=mx-ss
+VL_SVC=mx-vless
+OLD_SS_SVC=ssplus
+OLD_VL_SVC=vlessplus
 ACME_WEBROOT=${MX_ACME_WEBROOT:-${PX_ACME_WEBROOT:-/var/www/acme}}
 SHORTCUT=${MX_SHORTCUT:-${PX_SHORTCUT:-/usr/local/bin/mx}}
 SHORTCUT_ALIAS_OLD=${MX_SHORTCUT_ALIAS_OLD:-/usr/local/bin/mxpx}
@@ -137,6 +142,15 @@ env_get_from() {
   sed -n "s/^$2=//p" "$1" | head -1
 }
 env_get() { env_get_from "$ENV_FILE" "$1"; }
+# 读新键名，旧装（plus 时代键名）兜底：文件 新键 旧键
+env_get2() {
+  local v
+  v=$(env_get_from "$1" "$2")
+  [ -n "$v" ] || v=$(env_get_from "$1" "$3")
+  printf '%s' "$v"
+}
+ss_psk() { env_get2 "$SS_ENV_FILE" SS_PSK SSPLUS_PSK; }
+vl_priv() { env_get2 "$VL_ENV_FILE" VLESS_PRIVATE_KEY VLESSPLUS_PRIVATE_KEY; }
 
 # 改某个 env 文件里某个键（有则替换，无则追加）；值已校验不含空格/引号/$
 env_set() {
@@ -171,7 +185,7 @@ write_ss_env() { # 域名 端口 PSK 名称 证书 私钥
   cat > "$SS_ENV_FILE" <<EOF
 SS_DOMAIN=$1
 SS_PORT=$2
-SSPLUS_PSK=$3
+SS_PSK=$3
 SS_NAME=$4
 SS_CERT=$5
 SS_KEY=$6
@@ -185,7 +199,7 @@ write_vl_env() { # 域名 端口 UUID 私钥 公钥 short-id dest sni 名称
 VLESS_DOMAIN=$1
 VLESS_PORT=$2
 VLESS_UUID=$3
-VLESSPLUS_PRIVATE_KEY=$4
+VLESS_PRIVATE_KEY=$4
 VLESS_PUBLIC_KEY=$5
 VLESS_SHORT_ID=$6
 VLESS_DEST=$7
@@ -314,9 +328,9 @@ print_node() { # 协议 前缀
       echo "${pre}协议：SS"
       echo "${pre}域名：$d"
       echo "${pre}端口：$pt"
-      echo "${pre}PSK：$(env_get_from "$SS_ENV_FILE" SSPLUS_PSK)"
+      echo "${pre}PSK：$(ss_psk)"
       echo "${pre}名称：$nm"
-      echo "${pre}节点链接：$(ss_link "$(env_get_from "$SS_ENV_FILE" SSPLUS_PSK)" "$d" "$pt" "$nm")"
+      echo "${pre}节点链接：$(ss_link "$(ss_psk)" "$d" "$pt" "$nm")"
       ;;
     vless)
       d=$(env_get_from "$VL_ENV_FILE" VLESS_DOMAIN)
@@ -456,9 +470,32 @@ proto_exec_args() {
   esac
 }
 
+# 旧装迁移（编辑/同步时新二进制还没装）：旧二进制拷到新路径、
+# env 补新键名（旧键保留同值给旧核心读）、停旧服务删旧定义。
+# 重装安装时 build_core 已装新二进制，此处无操作，旧键随
+# write_*_env 重写文件消失。
+migrate_old_bin() { # 协议
+  local old_bin=""
+  case "$1" in
+    ss) old_bin=$OLD_SS_BIN ;;
+    vless) old_bin=$OLD_VL_BIN ;;
+    *) return 0 ;;
+  esac
+  [ -f "$(proto_bin "$1")" ] && return 0
+  [ -f "$old_bin" ] || return 0
+  mkdir -p "$(dirname "$(proto_bin "$1")")"
+  cp -a "$old_bin" "$(proto_bin "$1")"
+  case "$1" in
+    ss) env_set "$SS_ENV_FILE" SS_PSK "$(ss_psk)" ;;
+    vless) env_set "$VL_ENV_FILE" VLESS_PRIVATE_KEY "$(vl_priv)" ;;
+  esac
+  cleanup_old_svc "$1"
+}
+
 write_service() { # 协议
   local proto=$1 svc bin envf args f
   detect_os
+  migrate_old_bin "$proto"
   svc=$(proto_svc "$proto"); bin=$(proto_bin "$proto")
   envf=$(proto_env_file "$proto"); args=$(proto_exec_args "$proto")
   f=$(svc_file_for "$proto")
@@ -534,6 +571,30 @@ stop_proto() { # 协议（卸载用，失败不中断）
   fi
   rm -f "$(svc_file_for "$1")"
   [ "$PKG" = apk ] || systemctl daemon-reload 2>/dev/null || true
+  cleanup_old_svc "$1"
+}
+
+# 清理旧版（plus 时代）服务与二进制：协议。重装迁移用，
+# 凭据已在 env 里沿用，只停旧服务、删旧定义与旧二进制。
+cleanup_old_svc() {
+  local old_svc="" old_bin=""
+  case "$1" in
+    ss) old_svc=$OLD_SS_SVC; old_bin=$OLD_SS_BIN ;;
+    vless) old_svc=$OLD_VL_SVC; old_bin=$OLD_VL_BIN ;;
+    *) return 0 ;;
+  esac
+  detect_os
+  if [ "$PKG" = apk ]; then
+    rc-service "$old_svc" stop >/dev/null 2>&1 || true
+    rc-update del "$old_svc" default >/dev/null 2>&1 || true
+    rm -f "$OPENRC_DIR/$old_svc"
+  else
+    systemctl stop "$old_svc" >/dev/null 2>&1 || true
+    systemctl disable "$old_svc" >/dev/null 2>&1 || true
+    rm -f "$SYSTEMD_DIR/$old_svc.service"
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+  [ "$old_bin" = "$(proto_bin "$1")" ] || rm -f "$old_bin"
 }
 
 # ---- 共享证书 ----
@@ -769,13 +830,13 @@ fetch_src() {
 }
 
 # 编译所选核心并安装到目标路径：协议
-# 仓库路径：MX=evo/（./server） ss=ssplus/（./cmd/ssplus） VLESS=vlessplus/（./cmd/vlessplus）
+# 仓库路径：MX=evo/（./server） ss=ss/（./cmd/ss） VLESS=vless/（./cmd/vless）
 build_core() {
   local proto=$1 dir pkg out
   case "$proto" in
     mx)    dir=$SRC_ROOT/evo;       pkg=./server;          out=$TMP/mx-node-server ;;
-    ss)    dir=$SRC_ROOT/ssplus;    pkg=./cmd/ssplus;      out=$TMP/ssplus-server ;;
-    vless) dir=$SRC_ROOT/vlessplus; pkg=./cmd/vlessplus;   out=$TMP/vlessplus-server ;;
+    ss)    dir=$SRC_ROOT/ss;        pkg=./cmd/ss;          out=$TMP/ss-server ;;
+    vless) dir=$SRC_ROOT/vless;     pkg=./cmd/vless;       out=$TMP/vless-server ;;
   esac
   if [ ! -d "$dir" ]; then
     die "仓库里没有 $(proto_label "$proto") 源码：缺 ${dir#"$SRC_ROOT"/}/ 目录（应放在 bestmiao/mx 仓库根目录下），先把源码推到仓库再装"
@@ -917,7 +978,7 @@ install_proto() {
       ;;
     ss)
       local psk
-      psk=$(env_get_from "$SS_ENV_FILE" SSPLUS_PSK)
+      psk=$(ss_psk)
       [ -n "$psk" ] || psk=$("$SS_BIN" genkey) || die "生成 PSK 失败"
       pick_cert "$DOMAIN"
       write_ss_env "$DOMAIN" "$PORT" "$psk" "$NAME" "$CERT" "$KEY"
@@ -925,7 +986,7 @@ install_proto() {
     vless)
       local uuid priv pub sid gen
       uuid=$(env_get_from "$VL_ENV_FILE" VLESS_UUID)
-      priv=$(env_get_from "$VL_ENV_FILE" VLESSPLUS_PRIVATE_KEY)
+      priv=$(vl_priv)
       pub=$(env_get_from "$VL_ENV_FILE" VLESS_PUBLIC_KEY)
       sid=$(env_get_from "$VL_ENV_FILE" VLESS_SHORT_ID)
       if [ -z "$uuid" ] || [ -z "$priv" ] || [ -z "$pub" ]; then
@@ -940,6 +1001,7 @@ install_proto() {
       ;;
   esac
 
+  cleanup_old_svc "$proto"
   write_service "$proto"
   if [ "$proto" = mx ] && [ -f "$CFG_DIR/config.json" ]; then
     cp -a "$CFG_DIR/config.json" "$CFG_DIR/config.sing-box.json.bak"
@@ -1060,12 +1122,12 @@ edit_proto() { # 协议
       ;;
     ss)
       local psk npsk
-      psk=$(env_get_from "$SS_ENV_FILE" SSPLUS_PSK)
+      psk=$(ss_psk)
       npsk=$(ask_keep "PSK（回车保留原 PSK）" "$psk")
       case "$npsk" in ''|*[[:space:]]*|*'$'*|*'`'*|*'"'*|*"'"*|*';'*|*'&'*|*'|'*)
         echo "PSK 不对，未修改。"; return 0 ;;
       esac
-      env_set "$SS_ENV_FILE" SSPLUS_PSK "$npsk"
+      env_set "$SS_ENV_FILE" SS_PSK "$npsk"
       env_set "$SS_ENV_FILE" SS_PORT "$npt"
       env_set "$SS_ENV_FILE" SS_NAME "$nnm"
       ;;
