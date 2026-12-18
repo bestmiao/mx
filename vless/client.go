@@ -53,7 +53,7 @@ type ClientConfig struct {
 	// Timeout bounds connection setup. Default 15s.
 	Timeout time.Duration
 	// DialFunc, when set, opens the underlying TCP connection to
-	// the server instead of Dialer (chain proxy: the connection
+	// the server instead of Dialer (chained mode: the connection
 	// rides an entry node, which resolves Host). addr is always
 	// Host:Port — ServerIP is ignored. UDP rides the mux session
 	// over this TCP connection, so chained UDP works.

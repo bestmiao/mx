@@ -46,7 +46,7 @@ type ClientConfig struct {
 	// RootCAs verifies the server certificate; nil = system pool.
 	RootCAs *x509.CertPool
 	// DialFunc, when set, opens the underlying TCP connection to
-	// the server instead of Dialer (chain proxy: the connection
+	// the server instead of Dialer (chained mode: the connection
 	// rides an entry node, which resolves Host). addr is always
 	// Host:Port — ServerIP and AltPorts hopping are ignored, so
 	// the chain always lands on the base port. Native UDP cannot
