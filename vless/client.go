@@ -244,10 +244,18 @@ type UDPClient struct {
 	conn net.Conn // classic mode; nil in mux mode
 	// assoc is the mux UDP association currently carrying this
 	// client; nil in classic mode. Session rotation migrates the
-	// client to a new association (fresh XUDP session ID, stored
-	// inside the association, not here), so this is atomic: Send,
+	// client to a new association, so this is atomic: Send,
 	// Recv and Close may race the migration.
 	assoc atomic.Pointer[udpAssoc]
+	// xudpID is this client's stable XUDP session ID, assigned
+	// once and kept across association migrations: the server
+	// keys its upstream socket by it, so a fresh ID on rotation
+	// would change the NAT source port a game server sees and
+	// drop the game session. Guarded by the registering
+	// association's mu (registration is serialised by
+	// migrateMu on migration).
+	xudpID    [8]byte
+	xudpIDSet bool
 
 	recvCh    chan udpDatagram
 	done      chan struct{}

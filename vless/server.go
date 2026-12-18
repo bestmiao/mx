@@ -109,6 +109,14 @@ type Server struct {
 	mu        sync.Mutex
 	conns     map[net.Conn]bool
 	closing   bool
+	// xudpSessions is the server-wide XUDP session registry,
+	// keyed by the client's stable session ID. It outlives any
+	// one association stream so mux session rotation (new TLS
+	// + new association) keeps the same upstream UDP socket —
+	// and therefore the same NAT source port a game server
+	// binds its session to. Sessions idle out after 120s.
+	xudpMu       sync.Mutex
+	xudpSessions map[[8]byte]*xudpSession
 }
 
 // DefaultDest is the own-domain camouflage target for domain: the

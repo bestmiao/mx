@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/yamux"
@@ -53,8 +54,10 @@ import (
 // rotation never breaks a working path. The UDP association
 // migrates to the new session (eagerly in the background, or on
 // the next Send/DialUDP at the latest): existing UDPClients keep
-// receiving on the same channel, with fresh XUDP session IDs on
-// the new association.
+// receiving on the same channel under their stable XUDP session
+// IDs, and the server keeps each session's upstream socket in a
+// registry across associations, so the NAT source port a game
+// server sees never changes on rotation.
 //
 // Compatibility: an old server rejects command 3 (closes without a
 // VLESS response); the client then falls back to classic
@@ -317,18 +320,120 @@ func (s *Server) muxUDPAssoc(stream net.Conn) {
 	}
 }
 
+// xudpSession is one server-side XUDP session: an unconnected
+// upstream UDP socket plus the association writer replies
+// currently route to. It lives in the server registry (not in
+// one association) so rotation keeps the socket — and the NAT
+// source port a game server sees — stable.
+type xudpSession struct {
+	pc         net.PacketConn
+	lastActive atomic.Int64 // unix nano, either direction
+	writer     atomic.Pointer[xudpWriter]
+}
+
+type xudpWriter struct {
+	write func(status byte, id [8]byte, source string, payload []byte) error
+}
+
+const (
+	xudpIdleTimeout = 120 * time.Second
+	xudpMaxSessions = 1024
+)
+
+// xudpSessionFor returns the registry session for id, creating
+// its upstream socket (and reply goroutine) on first use.
+func (s *Server) xudpSessionFor(id [8]byte) (*xudpSession, error) {
+	s.xudpMu.Lock()
+	defer s.xudpMu.Unlock()
+	if s.xudpSessions == nil {
+		s.xudpSessions = make(map[[8]byte]*xudpSession)
+	}
+	if sess := s.xudpSessions[id]; sess != nil {
+		return sess, nil
+	}
+	if len(s.xudpSessions) >= xudpMaxSessions {
+		// Evict the least-recently-active session.
+		var oldestID [8]byte
+		var oldest int64
+		for k, v := range s.xudpSessions {
+			if la := v.lastActive.Load(); oldest == 0 || la < oldest {
+				oldestID, oldest = k, la
+			}
+		}
+		if old := s.xudpSessions[oldestID]; old != nil {
+			delete(s.xudpSessions, oldestID)
+			old.pc.Close()
+		}
+	}
+	var pc net.PacketConn
+	var err error
+	if s.cfg.listenUDP != nil {
+		pc, err = s.cfg.listenUDP()
+	} else {
+		pc, err = net.ListenPacket("udp", "")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if uc, ok := pc.(*net.UDPConn); ok {
+		uc.SetReadBuffer(1 << 20)
+		uc.SetWriteBuffer(1 << 20)
+	}
+	sess := &xudpSession{pc: pc}
+	sess.lastActive.Store(time.Now().UnixNano())
+	s.xudpSessions[id] = sess
+	go s.xudpReplyLoop(id, sess)
+	return sess, nil
+}
+
+// xudpReplyLoop pumps upstream replies to whichever association
+// most recently sent on this session. A dead association writer
+// only drops that reply; the session (and its NAT mapping)
+// survives until it idles out in both directions.
+func (s *Server) xudpReplyLoop(id [8]byte, sess *xudpSession) {
+	defer func() {
+		s.xudpMu.Lock()
+		if s.xudpSessions[id] == sess {
+			delete(s.xudpSessions, id)
+		}
+		s.xudpMu.Unlock()
+		sess.pc.Close()
+	}()
+	buf := make([]byte, maxUDPPayload)
+	for {
+		deadline := time.Unix(0, sess.lastActive.Load()).Add(xudpIdleTimeout)
+		remain := time.Until(deadline)
+		if remain <= 0 {
+			return
+		}
+		sess.pc.SetReadDeadline(time.Now().Add(remain))
+		n, src, err := sess.pc.ReadFrom(buf)
+		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() &&
+				time.Since(time.Unix(0, sess.lastActive.Load())) < xudpIdleTimeout {
+				continue // client still sending; re-arm
+			}
+			return
+		}
+		sess.lastActive.Store(time.Now().UnixNano())
+		if w := sess.writer.Load(); w != nil {
+			// Copy: buf is reused next iteration and the write
+			// may race a newer association's writer swap.
+			w.write(0, id, src.String(), append([]byte{}, buf[:n]...))
+		}
+	}
+}
+
 // muxXUDPAssoc relays XUDP datagram frames between one association
-// stream and one unconnected UDP socket per session ID. A session
-// may send to any target and receives replies from any source,
-// dispatched back by ID. Sessions idle out after 120s without
-// replies; at most 256 sessions per association.
+// stream and the server-wide session registry: one unconnected
+// UDP socket per session ID, kept across associations so mux
+// rotation does not change the NAT source port. A session may
+// send to any target and receives replies from any source,
+// dispatched back by ID.
 func (s *Server) muxXUDPAssoc(stream net.Conn) {
-	const maxSessions = 256
-	var mu sync.Mutex
-	sessions := make(map[[8]byte]net.PacketConn)
 	targets := newUDPTargetCache()
 	var wmu sync.Mutex
-	writeFrame := func(status byte, id [8]byte, source string, payload []byte) error {
+	writer := &xudpWriter{write: func(status byte, id [8]byte, source string, payload []byte) error {
 		srcAddr, err := encodeAddr(source)
 		if err != nil {
 			return err
@@ -345,19 +450,12 @@ func (s *Server) muxXUDPAssoc(stream net.Conn) {
 		defer wmu.Unlock()
 		_, err = stream.Write(frame)
 		return err
-	}
-	defer func() {
-		mu.Lock()
-		for _, pc := range sessions {
-			pc.Close()
-		}
-		mu.Unlock()
-	}()
+	}}
 
 	for {
 		var id [8]byte
 		if _, err := io.ReadFull(stream, id[:]); err != nil {
-			return
+			return // sessions live on in the registry until idle
 		}
 		target, err := readAddr(stream)
 		if err != nil {
@@ -371,68 +469,25 @@ func (s *Server) muxXUDPAssoc(stream net.Conn) {
 		// domain target otherwise costs a DNS lookup per datagram.
 		raddr, err := targets.resolve(s, target)
 		if err != nil {
-			if err := writeFrame(1, id, target, nil); err != nil {
-				return // stream broken; deferred cleanup closes sessions
+			if err := writer.write(1, id, target, nil); err != nil {
+				return
 			}
 			continue
 		}
-		mu.Lock()
-		pc := sessions[id]
-		if pc == nil && len(sessions) < maxSessions {
-			if s.cfg.listenUDP != nil {
-				pc, err = s.cfg.listenUDP()
-			} else {
-				pc, err = net.ListenPacket("udp", "")
-			}
-			if err == nil {
-				sessions[id] = pc
-				go func(id [8]byte, pc net.PacketConn) {
-					buf := make([]byte, maxUDPPayload)
-					for {
-						pc.SetReadDeadline(time.Now().Add(120 * time.Second))
-						n, src, err := pc.ReadFrom(buf)
-						if err != nil {
-							mu.Lock()
-							if sessions[id] == pc {
-								delete(sessions, id)
-							}
-							mu.Unlock()
-							pc.Close()
-							return
-						}
-						if err := writeFrame(0, id, src.String(), buf[:n]); err != nil {
-							// Stream is broken: delete the
-							// session and close its socket
-							// instead of leaking both until
-							// the association ends.
-							mu.Lock()
-							if sessions[id] == pc {
-								delete(sessions, id)
-							}
-							mu.Unlock()
-							pc.Close()
-							return
-						}
-					}
-				}(id, pc)
-			}
-		}
-		mu.Unlock()
-		if pc == nil {
-			if err := writeFrame(1, id, target, nil); err != nil {
-				return // stream broken; deferred cleanup closes sessions
+		sess, err := s.xudpSessionFor(id)
+		if err != nil {
+			if err := writer.write(1, id, target, nil); err != nil {
+				return
 			}
 			continue
 		}
-		pc.SetWriteDeadline(time.Now().Add(s.cfg.DialTimeout))
-		if _, err := pc.WriteTo(payload, raddr); err != nil {
+		// Replies route to the association that sent most
+		// recently (post-rotation packets move the writer).
+		sess.writer.Store(writer)
+		sess.lastActive.Store(time.Now().UnixNano())
+		sess.pc.SetWriteDeadline(time.Now().Add(s.cfg.DialTimeout))
+		if _, err := sess.pc.WriteTo(payload, raddr); err != nil {
 			targets.invalidate(target)
-			mu.Lock()
-			if sessions[id] == pc {
-				delete(sessions, id)
-			}
-			mu.Unlock()
-			pc.Close()
 		}
 	}
 }

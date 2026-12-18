@@ -430,6 +430,7 @@ func TestReplyCounterRandomEpochStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	srv.now = time.Now // epoch was only for the counter base
 	want := uint64(epoch.Unix())<<32 | 0xdeadbeef
 	if got := ctr.next.Load(); got != want {
 		t.Fatalf("counter start = %#x, want %#x", got, want)
@@ -532,7 +533,7 @@ func TestUDPSharedReplyCounterCapAndLRU(t *testing.T) {
 	listen, clientAddr := fakeUDPClient(t)
 	echo1, echo2, echo3 := echoUDP(t), echoUDP(t), echoUDP(t)
 	key := func(target string) string {
-		return fmt.Sprintf("%d|%s|%s", 42, clientAddr.String(), target)
+		return clientAddr.String() + "|" + target
 	}
 	sendServerUDP(t, srv, listen, clientAddr, psk, 42, 1, echo1, []byte("one"))
 	sendServerUDP(t, srv, listen, clientAddr, psk, 42, 2, echo2, []byte("two"))
@@ -669,7 +670,7 @@ func TestUDPConcurrentPacketsLastSeen(t *testing.T) {
 	}
 	wg.Wait()
 	srv.mu.Lock()
-	sess := srv.udpSess[fmt.Sprintf("%d|%s|%s", 5, clientAddr.String(), echo)]
+	sess := srv.udpSess[clientAddr.String()+"|"+echo]
 	srv.mu.Unlock()
 	if sess == nil || sess.lastSeen.Load() == 0 {
 		t.Fatal("session/lastSeen missing after concurrent packets")
@@ -726,19 +727,22 @@ func TestUDPReplyLoopIDsFromSharedCounter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	srv.now = time.Now // epoch was only for the counter base
 	ctr.refs = 2
-	replyKey := "42|127.0.0.1:1234"
+	replyKey := "127.0.0.1:1234"
 	srv.udpReply[replyKey] = ctr
 	writer := &fakeReplyWriter{wires: make(chan []byte, 4)}
 	clientAddr := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 1234}
 	targets := []string{"8.8.8.8:53", "1.1.1.1:53"}
 	fakes := []*fakeUDPTarget{newFakeUDPTarget(), newFakeUDPTarget()}
 	for i, target := range targets {
-		sess := &udpSession{target: fakes[i], window: &ReplayWindow{},
+		sess := &udpSession{target: fakes[i],
 			targetAddr: target, key: replyKey + "|" + target,
 			replyKey: replyKey, replyCtr: ctr}
 		srv.udpSess[sess.key] = sess
-		go srv.udpReplyLoop(writer, clientAddr, 42, sess)
+		sess.curID.Store(42)
+		sess.lastSeen.Store(time.Now().UnixNano())
+		go srv.udpReplyLoop(writer, clientAddr, sess)
 	}
 	base := uint64(epoch.Unix())<<32 | 0x01020304
 	for i, step := range []struct {

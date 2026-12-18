@@ -809,6 +809,14 @@ var udpListenPacket = func() (net.PacketConn, error) {
 		// 无 IPv6 的机器退回 udp4（v6 目标将发不出去，丢包）
 		conn, err = net.ListenPacket("udp4", ":0")
 	}
+	if err == nil {
+		// 游戏加入突发回包会溢出默认接收缓冲，未被泵读到的包
+		// 直接丢弃，游戏表现为断线。
+		if uc, ok := conn.(*net.UDPConn); ok {
+			uc.SetReadBuffer(1 << 20)
+			uc.SetWriteBuffer(1 << 20)
+		}
+	}
 	return conn, err
 }
 

@@ -405,10 +405,10 @@ type udpDatagram struct {
 
 // udpAssoc is the client's single UDP association stream inside
 // one mux generation, shared by every UDPClient of this Client.
-// In XUDP mode replies dispatch by session ID exactly; the ID is
-// stored here, keyed by client, so migration can re-register a
-// client under a fresh ID on the new association without racing
-// an in-flight send that still uses the old ID on the old stream.
+// In XUDP mode replies dispatch by session ID exactly; the ID
+// is stable per client across migrations (the server keeps the
+// upstream socket keyed by it, preserving the NAT mapping a
+// game session is bound to) and mirrored here for dispatch.
 // In legacy mode replies dispatch by requested target, where the
 // most recently used client for a target receives replies.
 type udpAssoc struct {
@@ -467,15 +467,21 @@ func (a *udpAssoc) register(u *UDPClient) {
 
 func (a *udpAssoc) registerLocked(u *UDPClient) {
 	if a.xudp {
-		var id [8]byte
+		// Stable ID across migrations (see UDPClient.xudpID):
+		// only draw once, and only redraw on a collision with a
+		// different client already on this association.
+		if !u.xudpIDSet {
+			rand.Read(u.xudpID[:])
+			u.xudpIDSet = true
+		}
 		for {
-			rand.Read(id[:])
-			if _, taken := a.byID[id]; !taken {
+			if other, taken := a.byID[u.xudpID]; !taken || other == u {
 				break
 			}
+			rand.Read(u.xudpID[:])
 		}
-		a.byID[id] = u
-		a.ids[u] = id
+		a.byID[u.xudpID] = u
+		a.ids[u] = u.xudpID
 	} else {
 		a.clients[u.target] = append(a.clients[u.target], u)
 	}
@@ -859,7 +865,7 @@ func (c *Client) migrateAssoc(ctx context.Context, from *udpAssoc) error {
 }
 
 // migrateLocked moves every client of from onto a fresh
-// association on gen (fresh XUDP session IDs), then closes from's
+// association on gen (stable XUDP session IDs), then closes from's
 // stream after a grace period so in-flight replies still
 // dispatch. Recv channels are untouched: a blocked Recv simply
 // receives the next reply from the new association. Legacy

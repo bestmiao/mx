@@ -397,6 +397,10 @@ func (c *Client) DialUDPContext(ctx context.Context) (*UDPClient, error) {
 		raw.Close()
 		return nil, fmt.Errorf("ss: udp dial returned %T", raw)
 	}
+	// Game-join bursts overflow the default receive buffer
+	// before the single RecvFrom goroutine drains it.
+	conn.SetReadBuffer(1 << 20)
+	conn.SetWriteBuffer(1 << 20)
 	sessionID, err := drawSessionID(c.readRand)
 	if err != nil {
 		conn.Close()

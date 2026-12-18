@@ -53,8 +53,10 @@ type Server struct {
 	fails   map[string]*failRecord
 	udpSess map[string]*udpSession
 	// udpReply holds the shared reply packet-ID counter per
-	// client UDP session (sessionID|clientAddr), across all
-	// of that session's per-target server sessions.
+	// client address, across all of that client's per-target
+	// server sessions and across session-ID rotations (the
+	// counter must stay monotonic so reply nonces never repeat
+	// under any one session subkey).
 	udpReply map[string]*udpReplyCounter
 	tcpLn    []net.Listener
 	udpConn  []*net.UDPConn
@@ -137,6 +139,11 @@ func (s *Server) Start() error {
 				s.Close()
 				return err
 			}
+			// Game traffic arrives in bursts (join replication);
+			// the default receive buffer drops packets the
+			// single reader goroutine has not reached yet.
+			conn.SetReadBuffer(1 << 20)
+			conn.SetWriteBuffer(1 << 20)
 			s.udpConn = append(s.udpConn, conn)
 			go s.udpLoop(conn)
 		}
@@ -724,10 +731,27 @@ type udpReplyWriter interface {
 
 type udpSession struct {
 	target udpTarget
-	window *ReplayWindow
-	// lastSeen is the last client packet time (unix nano),
-	// written by concurrent handleUDP goroutines and read
-	// for LRU eviction: atomic, not a plain time.Time.
+	// Replay windows are per client session ID: the client
+	// rotates its ID (and restarts packet IDs under the new
+	// subkey) every 90..150s, and the upstream socket must
+	// survive that rotation — a game server binds its session
+	// to the source IP:port it sees, so rebuilding the socket
+	// on rotation drops the player. The session is therefore
+	// keyed by (clientAddr, target), not by session ID; the
+	// current and previous IDs' windows are kept so in-flight
+	// old-ID packets still replay-check.
+	winMu   sync.Mutex
+	windows map[uint64]*ReplayWindow
+	winIDs  []uint64 // insertion order, for pruning to the last two
+	// curID is the latest client session ID seen; replies are
+	// sealed under it (the client accepts its current ID plus
+	// the previous one for a grace period).
+	curID atomic.Uint64
+	// lastSeen is the last activity time (unix nano): client
+	// packets and target replies both refresh it, so a flow
+	// the client keeps sending on never idles out just because
+	// the target went quiet. Written by concurrent goroutines
+	// and read for LRU eviction / idle expiry: atomic.
 	lastSeen atomic.Int64
 	// targetAddr is the client-requested destination, echoed as
 	// the source address in reply packets so a client sharing
@@ -736,6 +760,33 @@ type udpSession struct {
 	key        string
 	replyKey   string
 	replyCtr   *udpReplyCounter
+}
+
+// checkReplay replay-checks one client packet under its session
+// ID's window, adopting the ID as current. Only the two most
+// recent IDs keep windows; older IDs are dead (the client's own
+// grace period has long passed).
+func (sess *udpSession) checkReplay(sessionID, packetID uint64) error {
+	sess.winMu.Lock()
+	if sess.windows == nil {
+		sess.windows = make(map[uint64]*ReplayWindow)
+	}
+	win := sess.windows[sessionID]
+	if win == nil {
+		win = &ReplayWindow{}
+		sess.windows[sessionID] = win
+		sess.winIDs = append(sess.winIDs, sessionID)
+		for len(sess.winIDs) > 2 {
+			delete(sess.windows, sess.winIDs[0])
+			sess.winIDs = sess.winIDs[1:]
+		}
+	}
+	sess.winMu.Unlock()
+	// Adopt before the window check: the packet is already
+	// AEAD-authenticated, and replies racing this packet must
+	// seal under the new ID, not the rotated-out one.
+	sess.curID.Store(sessionID)
+	return win.Check(packetID)
 }
 
 // udpReplyCounter is the reply packet-ID counter shared by
@@ -789,8 +840,10 @@ func (s *Server) handleUDP(listen udpReplyWriter, clientAddr *net.UDPAddr, wire 
 	if err != nil || pkt.Target == "" {
 		return // silent drop: anti-probing
 	}
-	key := fmt.Sprintf("%d|%s|%s", pkt.SessionID, clientAddr.String(), pkt.Target)
-	replyKey := fmt.Sprintf("%d|%s", pkt.SessionID, clientAddr.String())
+	// Keyed by (clientAddr, target), NOT session ID: rotation
+	// must keep the same upstream socket (see udpSession).
+	key := clientAddr.String() + "|" + pkt.Target
+	replyKey := clientAddr.String()
 	s.mu.Lock()
 	sess := s.udpSess[key]
 	s.mu.Unlock()
@@ -808,12 +861,14 @@ func (s *Server) handleUDP(listen udpReplyWriter, clientAddr *net.UDPAddr, wire 
 		if err != nil {
 			return
 		}
+		target.SetReadBuffer(1 << 20)
+		target.SetWriteBuffer(1 << 20)
 		newCtr, err := s.newReplyCounter()
 		if err != nil {
 			target.Close()
 			return
 		}
-		candidate := &udpSession{target: target, window: &ReplayWindow{},
+		candidate := &udpSession{target: target,
 			targetAddr: pkt.Target, key: key, replyKey: replyKey}
 		candidate.lastSeen.Store(s.nowTime().UnixNano())
 
@@ -843,10 +898,10 @@ func (s *Server) handleUDP(listen udpReplyWriter, clientAddr *net.UDPAddr, wire 
 				// which does the map/counter cleanup.
 				evicted.target.Close()
 			}
-			go s.udpReplyLoop(listen, clientAddr, pkt.SessionID, sess)
+			go s.udpReplyLoop(listen, clientAddr, sess)
 		}
 	}
-	if err := sess.window.Check(pkt.PacketID); err != nil {
+	if err := sess.checkReplay(pkt.SessionID, pkt.PacketID); err != nil {
 		return // replay: silent drop
 	}
 	sess.lastSeen.Store(s.nowTime().UnixNano())
@@ -869,7 +924,7 @@ func (s *Server) evictOldestUDPLocked() *udpSession {
 	return oldest
 }
 
-func (s *Server) udpReplyLoop(listen udpReplyWriter, clientAddr *net.UDPAddr, sessionID uint64, sess *udpSession) {
+func (s *Server) udpReplyLoop(listen udpReplyWriter, clientAddr *net.UDPAddr, sess *udpSession) {
 	defer func() {
 		// Drop the session so a later packet to the same target
 		// builds a fresh one instead of writing to a dead socket.
@@ -890,13 +945,31 @@ func (s *Server) udpReplyLoop(listen udpReplyWriter, clientAddr *net.UDPAddr, se
 	}()
 	buf := make([]byte, 65535)
 	for {
-		sess.target.SetReadDeadline(time.Now().Add(udpIdleTimeout))
+		// Idle expiry counts from the last activity in EITHER
+		// direction: a game client that keeps sending while
+		// the target is briefly quiet must not lose its
+		// upstream socket (and with it the NAT mapping the
+		// game session is bound to).
+		deadline := time.Unix(0, sess.lastSeen.Load()).Add(udpIdleTimeout)
+		if remain := time.Until(deadline); remain <= 0 {
+			return
+		} else {
+			sess.target.SetReadDeadline(time.Now().Add(remain))
+		}
 		n, err := sess.target.Read(buf)
 		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() &&
+				time.Since(time.Unix(0, sess.lastSeen.Load())) < udpIdleTimeout {
+				continue // client still sending; re-arm
+			}
 			return
 		}
+		sess.lastSeen.Store(s.nowTime().UnixNano())
 		wire, err := SealUDP(s.cfg.PSK, &UDPPacket{
-			SessionID: sessionID, PacketID: sess.replyCtr.next.Add(1),
+			// Latest session ID: after a rotation the client
+			// only accepts its new ID (plus the old one for a
+			// short grace), never the ID this loop started with.
+			SessionID: sess.curID.Load(), PacketID: sess.replyCtr.next.Add(1),
 			Target:  sess.targetAddr, // reply source address
 			Payload: append([]byte{}, buf[:n]...),
 		}, true)

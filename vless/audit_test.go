@@ -412,11 +412,11 @@ func udpFrame(t *testing.T, id *[8]byte, target string, payload []byte) []byte {
 	return frame.Bytes()
 }
 
-// writeFrame failure must delete the session and close its socket
-// immediately, not leak both until the association ends. The
-// stream's Read side stays blocked, so the association-level
-// deferred cleanup cannot be what closes the socket.
-func TestXUDPWriteFrameFailureClosesSession(t *testing.T) {
+// A reply write failure (association stream died mid-rotation)
+// must NOT kill the XUDP session: it lives in the server
+// registry so the next association reuses the same upstream
+// socket and NAT mapping. Only idle expiry closes it.
+func TestXUDPWriteFrameFailureKeepsSession(t *testing.T) {
 	fake := newFakePacketConn()
 	srv := NewServer(ServerConfig{
 		AllowPrivate: true,
@@ -432,13 +432,36 @@ func TestXUDPWriteFrameFailureClosesSession(t *testing.T) {
 		srv.muxXUDPAssoc(stream)
 		close(done)
 	}()
+	// Session registers and survives the failed reply write.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		srv.xudpMu.Lock()
+		_, ok := srv.xudpSessions[id]
+		srv.xudpMu.Unlock()
+		if ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("session never registered")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	select {
 	case <-fake.closed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("session socket not closed after writeFrame failure")
+		t.Fatal("session socket closed on write failure; NAT mapping would break")
+	case <-time.After(300 * time.Millisecond):
 	}
 	stream.Close()
 	<-done
+	// Association ending also leaves the session for the next
+	// association (rotation); idle expiry is the only cleanup.
+	srv.xudpMu.Lock()
+	_, ok := srv.xudpSessions[id]
+	srv.xudpMu.Unlock()
+	if !ok {
+		t.Fatal("session removed when association ended")
+	}
+	fake.Close()
 }
 
 func TestLegacyUDPWriteFrameFailureClosesUpstream(t *testing.T) {

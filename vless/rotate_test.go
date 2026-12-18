@@ -587,8 +587,11 @@ func TestUDPMigrationXUDP(t *testing.T) {
 	}
 	newAID, _ := newAssoc.idOf(a)
 	newBID, _ := newAssoc.idOf(b)
-	if newAID == oldAID || newBID == oldBID || newAID == newBID {
-		t.Fatal("XUDP session IDs not refreshed on migration")
+	// IDs are STABLE across migration: the server keys the
+	// upstream socket by ID, so a fresh ID would change the
+	// NAT source port and drop a game session.
+	if newAID != oldAID || newBID != oldBID || newAID == newBID {
+		t.Fatal("XUDP session IDs changed on migration (NAT mapping would break)")
 	}
 
 	// Send after migration; each client gets only its own reply,

@@ -690,3 +690,46 @@ func TestUDPConcurrentSendRotation(t *testing.T) {
 			len(ids))
 	}
 }
+
+// Server side of UDP rotation: the client rotates its session
+// ID every 90..150s. The server must keep ONE upstream socket
+// per (clientAddr, target) across rotations — a game server
+// (Roblox/RakNet) binds its session to the source IP:port it
+// sees, so a fresh upstream socket on rotation reads as a new
+// endpoint and the game drops the player (error 277).
+func TestServerUDPRotationKeepsUpstreamSocket(t *testing.T) {
+	psk := testPSK(t)
+	srv := NewServer(ServerConfig{PSK: psk, AllowPrivate: true})
+	defer closeUDPSessions(srv)
+	listen, clientAddr := fakeUDPClient(t)
+	echo := echoUDP(t)
+
+	// Pre-rotation packets under session 42.
+	sendServerUDP(t, srv, listen, clientAddr, psk, 42, 1, echo, []byte("game-1"))
+	sendServerUDP(t, srv, listen, clientAddr, psk, 42, 2, echo, []byte("game-2"))
+	srv.mu.Lock()
+	var before *udpSession
+	for _, s := range srv.udpSess {
+		before = s
+	}
+	srv.mu.Unlock()
+	if before == nil {
+		t.Fatal("no session created")
+	}
+
+	// Rotation: fresh session ID, packet IDs restart at 1.
+	sendServerUDP(t, srv, listen, clientAddr, psk, 43, 1, echo, []byte("game-3"))
+	sendServerUDP(t, srv, listen, clientAddr, psk, 43, 2, echo, []byte("game-4"))
+	srv.mu.Lock()
+	n := len(srv.udpSess)
+	var after *udpSession
+	for _, s := range srv.udpSess {
+		after = s
+	}
+	srv.mu.Unlock()
+	if n != 1 || after != before {
+		t.Fatalf("rotation created a new upstream session (n=%d same=%v): "+
+			"game server would see a new source port and drop the session",
+			n, after == before)
+	}
+}
