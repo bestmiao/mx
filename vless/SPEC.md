@@ -108,7 +108,7 @@ vision 本身未实现，按普通 MUX/经典模式跑（MUX 已免每连接
 ## dest 目标站选择：默认偷自己域名
 
 默认 dest=自己域名:443、SNI=自己域名（链接 sni=域名、host 也是
-域名）。443 上是本机 PX：未认证流量只见 Home Media Center 伪装站（与 PX/SS 同页），证书是
+域名）。443 上是本机 HTTPS：未认证流量只见 Home Media Center 伪装站，证书是
 该域名的真 Let's Encrypt 证书。探测者连 VLESS 端口（默认 8443）
 被 splice 到本机 PX 443，看到的证书、网站与直连 443 完全一致，
 就像同一网站的备用端口；SNI、证书、网站三者同名自洽。不借

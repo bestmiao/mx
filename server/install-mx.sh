@@ -1,19 +1,20 @@
 #!/bin/bash
-# MX / SS / VLESS Reality 三协议统一一键安装（自研 Go 核心，源码编译）
+# MX 两协议统一一键安装：HTTPS / VLESS Reality（自研 Go 核心，源码编译）
 # 用法：
 #   无参数运行进编号菜单；安装后输入 mx 进菜单（旧命令 px/mxpx 也可）
-#   菜单 1 安装节点 -> 二级选协议：1 HTTPS / 2 SS / 3 VLESS Reality / 4 全部安装 / 5 返回
-#   查看 / 编辑 / 卸载同样先选协议；5 开启BBR；6 退出脚本
-#   bash install-mx.sh --proto mx|ss|vless|all [--domain 域名] [--port 端口]
-#       （all=三协议全部安装，域名问一次、三端口各问一次回车默认）
+#   菜单 1 安装节点 -> 二级选协议：1 HTTPS / 2 VLESS Reality / 3 全部安装 / 4 返回
+#   查看同样先选协议（1 HTTPS / 2 VLESS Reality / 3 全部查看 / 4 返回）；
+#   编辑 / 卸载先选协议（1 HTTPS / 2 VLESS Reality / 3 返回）；5 开启BBR；6 退出脚本
+#   bash install-mx.sh --proto mx|vless|all [--domain 域名] [--port 端口]
+#       （all=两协议全部安装，域名问一次、两端口各问一次回车默认）
 #       [--user 账号] [--pass 密码] [--email 邮箱] [--name 节点名]
 #       [--dest 伪装站:443] [--sni 域名]         （不带 --proto 默认 mx，旧 --proto px/mxpx 同 mx 兼容旧用法；
 #       VLESS 默认 dest=自己域名:443、SNI=自己域名，一般不用传 --dest/--sni）
-#   bash install-mx.sh uninstall [mx|ss|vless]   （不带协议=三协议全卸）
+#   bash install-mx.sh uninstall [mx|vless]   （不带协议=两协议全卸，并清理旧版
+#       SS 服务残留 mx-ss/ssplus，见 cleanup_legacy_ss；uninstall ss 只清该残留）
 # 默认端口：HTTPS 443（TCP+UDP，QUIC 跳跃 UDP 30000-30099）
-#           SS 9443（TCP，UDP 跳跃 31000-31099）
 #           VLESS Reality 8443（TCP）
-# 证书共享：三协议共用一个域名；HTTPS 与 SS 共用同一张 Let's Encrypt 证书
+# 域名共享：两协议共用一个域名；HTTPS 用 Let's Encrypt 证书
 #   （certbot HTTP-01 自动申请/续期，改域名时同步更新两个服务）；
 #   VLESS Reality 不用自己的证书：伪装偷自己域名，dest=自己域名:443
 #   （本机 HTTPS 伪装站，真证书+Home Media Center 伪装站）、SNI=自己域名，链接 sni=域名；
@@ -21,33 +22,31 @@
 #   443 会 splice 回自己，脚本与核心都拦截）。装 VLESS 自动沿用已装
 #   协议的共享域名生成 dest/SNI；HTTPS 没装时 443 无伪装站，脚本会警告
 #   先装 HTTPS。改共享域名/HTTPS 端口时，自己域名式 dest/SNI 自动跟随同步。
-#   只装 SS 时 certbot 用 standalone 占 80 申请；HTTPS 在运行时走 HTTPS 的
-#   80 端口 webroot 申请，互不打架。
+#   HTTPS 在运行时走 HTTPS 的 80 端口 webroot 申请证书，否则 certbot
+#   用 standalone 占 80 申请，互不打架。
 # 仓库路径设计（bestmiao/mx 仓库根目录，脚本拉 main 分支 tarball 编译所选核心）：
 #   server/install-mx.sh 本脚本
 #   evo/                            MX 核心（go build ./server）
-#   ss/                             SS 核心（go build ./cmd/ss）
 #   vless/                          VLESS Reality 核心（go build ./cmd/vless）
 #   所选协议源码目录不在仓库里时直接报错并指明缺哪个路径，不装半成品。
 # 特性（MX 沿用旧版）：伪装网站 + 防主动探测 + 报到信任 + 防爆破 + MTU 修复，
-#   见 evo/server 源码；重装同一协议沿用旧账号/密码/PSK/UUID/密钥，节点不失效；
+#   见 evo/server 源码；重装同一协议沿用旧账号/密码/UUID/密钥，节点不失效；
 #   每协议新装独立生成凭据，不与其他节点共用。
 set -euo pipefail
 
 BIN=${MX_BIN:-${PX_BIN:-/usr/local/bin/px-node-server}}
-SS_BIN=${MX_SS_BIN:-${PX_SS_BIN:-/usr/local/bin/ss-server}}
 VL_BIN=${MX_VL_BIN:-${PX_VL_BIN:-/usr/local/bin/vless-server}}
-# 旧版（plus 时代）服务/二进制名：重装时自动迁移清理，凭据沿用
-OLD_SS_BIN=/usr/local/bin/ssplus-server
+# 旧版 SS 已移除：以下仅供卸载时清理旧 SS 服务残留（见 cleanup_legacy_ss），
+# 不再安装/查看/编辑 SS。旧版 VLESS（plus 时代）服务/二进制名：重装时自动迁移清理，凭据沿用
+LEGACY_SS_BINS="/usr/local/bin/ss-server /usr/local/bin/ssplus-server"
+LEGACY_SS_SVCS="mx-ss ssplus"
 OLD_VL_BIN=/usr/local/bin/vlessplus-server
 CFG_DIR=${MX_CFG_DIR:-${PX_CFG_DIR:-/usr/local/etc/px-node}}
 ENV_FILE=$CFG_DIR/node.env
-SS_ENV_FILE=$CFG_DIR/ss.env
+LEGACY_SS_ENV=$CFG_DIR/ss.env
 VL_ENV_FILE=$CFG_DIR/vless.env
 SVC=px-node
-SS_SVC=mx-ss
 VL_SVC=mx-vless
-OLD_SS_SVC=ssplus
 OLD_VL_SVC=vlessplus
 ACME_WEBROOT=${MX_ACME_WEBROOT:-${PX_ACME_WEBROOT:-/var/www/acme}}
 SHORTCUT=${MX_SHORTCUT:-${PX_SHORTCUT:-/usr/local/bin/mx}}
@@ -62,12 +61,9 @@ LE_DIR=${MX_LE_DIR:-${PX_LE_DIR:-/etc/letsencrypt}}
 REPO_TARBALL=${MX_REPO_TARBALL:-${PX_REPO_TARBALL:-https://codeload.github.com/bestmiao/mx/tar.gz/refs/heads/main}}
 DEFAULT_USER=miao
 MX_DEFAULT_PORT=443
-SS_DEFAULT_PORT=9443
 VL_DEFAULT_PORT=8443
 MX_UDP_BASE=30000
 MX_UDP_HOP=100
-SS_UDP_BASE=31000
-SS_UDP_HOP=100
 PKG=""
 
 # ---- 安装进度条：单行刷新不刷屏；全部安装时每协议进度映射到总进度 ----
@@ -116,53 +112,39 @@ detect_os() {
 proto_label() {
   case "$1" in
     mx) echo "HTTPS" ;;
-    ss) echo "SS" ;;
     vless) echo "VLESS Reality" ;;
   esac
 }
 proto_svc() {
   case "$1" in
     mx) echo "$SVC" ;;
-    ss) echo "$SS_SVC" ;;
     vless) echo "$VL_SVC" ;;
   esac
 }
 proto_bin() {
   case "$1" in
     mx) echo "$BIN" ;;
-    ss) echo "$SS_BIN" ;;
     vless) echo "$VL_BIN" ;;
   esac
 }
 proto_env_file() {
   case "$1" in
     mx) echo "$ENV_FILE" ;;
-    ss) echo "$SS_ENV_FILE" ;;
     vless) echo "$VL_ENV_FILE" ;;
   esac
 }
 proto_default_port() {
   case "$1" in
     mx) echo "$MX_DEFAULT_PORT" ;;
-    ss) echo "$SS_DEFAULT_PORT" ;;
     vless) echo "$VL_DEFAULT_PORT" ;;
   esac
 }
 proto_installed() { [ -f "$(proto_env_file "$1")" ]; }
-any_installed() { proto_installed mx || proto_installed ss || proto_installed vless; }
+any_installed() { proto_installed mx || proto_installed vless; }
 # 除某协议外还有没有别的协议装着
 other_installed() {
   local p
-  for p in mx ss vless; do
-    [ "$p" = "$1" ] && continue
-    proto_installed "$p" && return 0
-  done
-  return 1
-}
-# 除某协议外还有没有别的用证书的协议（HTTPS/SS）装着
-other_tls_installed() {
-  local p
-  for p in mx ss; do
+  for p in mx vless; do
     [ "$p" = "$1" ] && continue
     proto_installed "$p" && return 0
   done
@@ -182,7 +164,6 @@ env_get2() {
   [ -n "$v" ] || v=$(env_get_from "$1" "$3")
   printf '%s' "$v"
 }
-ss_psk() { env_get2 "$SS_ENV_FILE" SS_PSK SSPLUS_PSK; }
 vl_priv() { env_get2 "$VL_ENV_FILE" VLESS_PRIVATE_KEY VLESSPLUS_PRIVATE_KEY; }
 
 # 改某个 env 文件里某个键（有则替换，无则追加）；值已校验不含空格/引号/$
@@ -213,19 +194,6 @@ NODE_KEY=$7
 EOF
   chmod 600 "$ENV_FILE"
 }
-write_ss_env() { # 域名 端口 PSK 名称 证书 私钥
-  mkdir -p "$CFG_DIR"
-  cat > "$SS_ENV_FILE" <<EOF
-SS_DOMAIN=$1
-SS_PORT=$2
-SS_PSK=$3
-SS_NAME=$4
-SS_CERT=$5
-SS_KEY=$6
-SS_UDP_BASE=$SS_UDP_BASE
-EOF
-  chmod 600 "$SS_ENV_FILE"
-}
 write_vl_env() { # 域名 端口 UUID 私钥 公钥 short-id dest sni 名称
   mkdir -p "$CFG_DIR"
   cat > "$VL_ENV_FILE" <<EOF
@@ -246,14 +214,13 @@ EOF
 proto_domain() {
   case "$1" in
     mx) env_get_from "$ENV_FILE" NODE_DOMAIN ;;
-    ss) env_get_from "$SS_ENV_FILE" SS_DOMAIN ;;
     vless) env_get_from "$VL_ENV_FILE" VLESS_DOMAIN ;;
   esac
 }
-# 共享域名：任一已装协议的域名（三协议共用）
+# 共享域名：任一已装协议的域名（两协议共用）
 shared_domain() {
   local p d
-  for p in mx ss vless; do
+  for p in mx vless; do
     d=$(proto_domain "$p")
     [ -n "$d" ] && { echo "$d"; return 0; }
   done
@@ -330,11 +297,6 @@ url_encode() {
 
 # 节点链接
 mx_link() { echo "https://$(url_encode "$1"):$(url_encode "$2")@$3:$4#$5"; }
-ss_link() { # PSK 域名 端口 名称（PSK 转 raw-url base64 进链接）
-  local psk
-  psk=$(printf '%s' "$1" | tr '+/' '-_' | tr -d '=')
-  echo "ss://$psk@$2:$3?udp=$SS_UDP_BASE-$((SS_UDP_BASE + SS_UDP_HOP - 1))#$4"
-}
 vl_link() { # UUID 域名 端口 公钥 short-id sni 名称
   echo "vless://$1@$2:$3?encryption=none&security=reality&sni=$6&fp=chrome&pbk=$4&sid=$5&type=tcp#$7"
 }
@@ -353,17 +315,6 @@ print_node() { # 协议 前缀
       echo "${pre}密码：$(env_get NODE_PASS)"
       echo "${pre}名称：$nm"
       echo "${pre}节点链接：$(mx_link "$(env_get NODE_USER)" "$(env_get NODE_PASS)" "$d" "$pt" "$nm")"
-      ;;
-    ss)
-      d=$(env_get_from "$SS_ENV_FILE" SS_DOMAIN)
-      pt=$(env_get_from "$SS_ENV_FILE" SS_PORT); pt=${pt:-$SS_DEFAULT_PORT}
-      nm=$(env_get_from "$SS_ENV_FILE" SS_NAME); nm=${nm:-${d%%.*}}
-      echo "${pre}协议：SS"
-      echo "${pre}域名：$d"
-      echo "${pre}端口：$pt"
-      echo "${pre}PSK：$(ss_psk)"
-      echo "${pre}名称：$nm"
-      echo "${pre}节点链接：$(ss_link "$(ss_psk)" "$d" "$pt" "$nm")"
       ;;
     vless)
       d=$(env_get_from "$VL_ENV_FILE" VLESS_DOMAIN)
@@ -437,10 +388,10 @@ valid_dest() {
 }
 
 # 端口冲突检查（安装/编辑共用）：协议 端口；无冲突返回 0，冲突时把
-# 原因打到 stdout 并返回 1，调用方拒绝并提示。80 与两个 UDP 跳段无条件
+# 原因打到 stdout 并返回 1，调用方拒绝并提示。80 与 UDP 跳段无条件
 # 保留：80 是 HTTPS 的 HTTP 监听/证书申请口，30000-30099 是 HTTPS 的
-# QUIC 跳段、31000-31099 是 SS 的 UDP 跳段，主端口落进去现在或将来装
-# 另一协议时都会撞上；另两协议已装的主端口同样不能撞。
+# QUIC 跳段，主端口落进去现在或将来装另一协议时都会撞上；另一协议
+# 已装的主端口同样不能撞。
 port_conflict() {
   local proto=$1 port=$2 p op
   if [ "$port" -eq 80 ]; then
@@ -451,16 +402,11 @@ port_conflict() {
     echo "端口 $port 落在 HTTPS 的 UDP 跳跃段 $MX_UDP_BASE-$((MX_UDP_BASE + MX_UDP_HOP - 1)) 内，换一个端口"
     return 1
   fi
-  if [ "$port" -ge "$SS_UDP_BASE" ] && [ "$port" -le $((SS_UDP_BASE + SS_UDP_HOP - 1)) ]; then
-    echo "端口 $port 落在 SS 的 UDP 跳跃段 $SS_UDP_BASE-$((SS_UDP_BASE + SS_UDP_HOP - 1)) 内，换一个端口"
-    return 1
-  fi
-  for p in mx ss vless; do
+  for p in mx vless; do
     [ "$p" = "$proto" ] && continue
     proto_installed "$p" || continue
     case "$p" in
       mx) op=$(env_get NODE_PORT) ;;
-      ss) op=$(env_get_from "$SS_ENV_FILE" SS_PORT) ;;
       vless) op=$(env_get_from "$VL_ENV_FILE" VLESS_PORT) ;;
     esac
     op=${op:-$(proto_default_port "$p")}
@@ -488,11 +434,6 @@ proto_exec_args() {
       cert=$(env_get NODE_CERT); key=$(env_get NODE_KEY)
       echo "-listen :$pt -quic-listen :$pt -quic-ports $MX_UDP_BASE-$((MX_UDP_BASE + MX_UDP_HOP - 1)) -http-listen :80 -cert $cert -key $key -acme-webroot $ACME_WEBROOT"
       ;;
-    ss)
-      pt=$(env_get_from "$SS_ENV_FILE" SS_PORT); pt=${pt:-$SS_DEFAULT_PORT}
-      cert=$(env_get_from "$SS_ENV_FILE" SS_CERT); key=$(env_get_from "$SS_ENV_FILE" SS_KEY)
-      echo "server -listen :$pt -cert $cert -key $key -udp $SS_UDP_BASE -hop $SS_UDP_HOP"
-      ;;
     vless)
       pt=$(env_get_from "$VL_ENV_FILE" VLESS_PORT); pt=${pt:-$VL_DEFAULT_PORT}
       domain=$(proto_domain vless)
@@ -510,7 +451,6 @@ proto_exec_args() {
 migrate_old_bin() { # 协议
   local old_bin=""
   case "$1" in
-    ss) old_bin=$OLD_SS_BIN ;;
     vless) old_bin=$OLD_VL_BIN ;;
     *) return 0 ;;
   esac
@@ -518,10 +458,7 @@ migrate_old_bin() { # 协议
   [ -f "$old_bin" ] || return 0
   mkdir -p "$(dirname "$(proto_bin "$1")")"
   cp -a "$old_bin" "$(proto_bin "$1")"
-  case "$1" in
-    ss) env_set "$SS_ENV_FILE" SS_PSK "$(ss_psk)" ;;
-    vless) env_set "$VL_ENV_FILE" VLESS_PRIVATE_KEY "$(vl_priv)" ;;
-  esac
+  env_set "$VL_ENV_FILE" VLESS_PRIVATE_KEY "$(vl_priv)"
   cleanup_old_svc "$1"
 }
 
@@ -612,7 +549,6 @@ stop_proto() { # 协议（卸载用，失败不中断）
 cleanup_old_svc() {
   local old_svc="" old_bin=""
   case "$1" in
-    ss) old_svc=$OLD_SS_SVC; old_bin=$OLD_SS_BIN ;;
     vless) old_svc=$OLD_VL_SVC; old_bin=$OLD_VL_BIN ;;
     *) return 0 ;;
   esac
@@ -628,6 +564,30 @@ cleanup_old_svc() {
     systemctl daemon-reload >/dev/null 2>&1 || true
   fi
   [ "$old_bin" = "$(proto_bin "$1")" ] || rm -f "$old_bin"
+}
+
+# 清理旧版 SS 服务残留（SS 协议已移除，仅卸载/清理时调用，不再安装）：
+# 停删 mx-ss / ssplus 服务（systemd + OpenRC 都试）、删 ss-server /
+# ssplus-server 二进制与 ss.env 配置；失败不中断。证书是共享域名那张，
+# HTTPS 还在用时不能删，故此处不碰证书（全卸时由 uninstall_proto mx 删，
+# 只清 SS 残留且 HTTPS 未装时由调用方决定）。
+cleanup_legacy_ss() {
+  local svc bin
+  detect_os
+  for svc in $LEGACY_SS_SVCS; do
+    if [ "$PKG" = apk ]; then
+      rc-service "$svc" stop >/dev/null 2>&1 || true
+      rc-update del "$svc" default >/dev/null 2>&1 || true
+      rm -f "$OPENRC_DIR/$svc"
+    else
+      systemctl stop "$svc" >/dev/null 2>&1 || true
+      systemctl disable "$svc" >/dev/null 2>&1 || true
+      rm -f "$SYSTEMD_DIR/$svc.service"
+    fi
+  done
+  [ "$PKG" = apk ] || systemctl daemon-reload >/dev/null 2>&1 || true
+  for bin in $LEGACY_SS_BINS; do rm -f "$bin"; done
+  rm -f "$LEGACY_SS_ENV"
 }
 
 # ---- 共享证书 ----
@@ -680,7 +640,7 @@ pick_cert() {
 }
 
 # 把共享域名/证书同步到所有已装协议：域名 证书 私钥 [要重启的协议...]
-# HTTPS/SS 更新 env + 服务定义并重启；VLESS 更新域名，自己域名式
+# HTTPS 更新 env + 服务定义并重启；VLESS 更新域名，自己域名式
 # dest/SNI 跟随换新域名并重启 VLESS（显式外站 dest/SNI 不动）
 sync_shared() {
   local domain=$1 cert=$2 key=$3
@@ -690,12 +650,6 @@ sync_shared() {
     env_set "$ENV_FILE" NODE_CERT "$cert"
     env_set "$ENV_FILE" NODE_KEY "$key"
     write_service mx
-  fi
-  if proto_installed ss; then
-    env_set "$SS_ENV_FILE" SS_DOMAIN "$domain"
-    env_set "$SS_ENV_FILE" SS_CERT "$cert"
-    env_set "$SS_ENV_FILE" SS_KEY "$key"
-    write_service ss
   fi
   if proto_installed vless; then
     local vl_old vl_changed
@@ -715,15 +669,15 @@ sync_shared() {
 }
 
 # 域名/证书变更后申请真证书并同步：域名 [邮箱]；成功返回 0
-# 调用前 HTTPS/SS 服务须已按新域名（临时证书）起好，80 端口才有着落
+# 调用前 HTTPS 服务须已按新域名（临时证书）起好，80 端口才有着落
 apply_cert() {
   local domain=$1 email=${2:-}
   echo "申请证书（$domain）..."
   if issue_cert "$domain" "$email"; then
     sync_shared "$domain" "$LE_DIR/live/$domain/fullchain.pem" \
-      "$LE_DIR/live/$domain/privkey.pem" mx ss
+      "$LE_DIR/live/$domain/privkey.pem" mx
     sleep 1
-    echo "证书已由 certbot 管理，自动续期，HTTPS 与 SS 共用同一张。"
+    echo "证书已由 certbot 管理，自动续期。"
     return 0
   fi
   echo "警告：证书申请失败，当前使用临时证书。请检查域名解析和 80 端口放行后，在菜单选 3 编辑节点，一路回车即可重试。"
@@ -861,7 +815,7 @@ install_deps() { # 协议（VLESS 不用证书，免装 certbot/openssl）
 
 # 拉仓库源码到 $TMP/repo（MX_SRC_DIR 指定本地仓库根目录时直接用，调试/离线用；旧 PX_SRC_DIR 兜底）
 fetch_src() {
-  # 全部安装串行复用：源码只拉一次，三协议共用同一份
+  # 全部安装串行复用：源码只拉一次，两协议共用同一份
   if [ -n "${MX_SHARED:-}" ] && [ -d "$MX_SHARED/repo" ]; then
     SRC_ROOT=$MX_SHARED/repo
     return 0
@@ -902,14 +856,13 @@ clean_go_cache() {
 }
 
 # 编译所选核心并安装到目标路径：协议
-# 仓库路径：MX=evo/（./server） ss=ss/（./cmd/ss） VLESS=vless/（./cmd/vless）
+# 仓库路径：MX=evo/（./server） VLESS=vless/（./cmd/vless）
 # 小硬盘（1G）全部安装防爆：缓存全放本次临时目录，编译完立刻清，
-# 三协议逐个装、逐个清，峰值只占一个协议的缓存，不累积
+# 两协议逐个装、逐个清，峰值只占一个协议的缓存，不累积
 build_core() {
   local proto=$1 dir pkg out avail
   case "$proto" in
     mx)    dir=$SRC_ROOT/evo;       pkg=./server;          out=$TMP/mx-node-server ;;
-    ss)    dir=$SRC_ROOT/ss;        pkg=./cmd/ss;          out=$TMP/ss-server ;;
     vless) dir=$SRC_ROOT/vless;     pkg=./cmd/vless;       out=$TMP/vless-server ;;
   esac
   if [ ! -d "$dir" ]; then
@@ -965,10 +918,6 @@ install_proto() {
         [ -n "$DOMAIN" ] || DOMAIN=$(json_field "$CFG_DIR/config.json" server_name)
       fi
       ;;
-    ss)
-      [ -n "$PORT" ] || PORT=$(env_get_from "$SS_ENV_FILE" SS_PORT)
-      [ -n "$NAME" ] || NAME=$(env_get_from "$SS_ENV_FILE" SS_NAME)
-      ;;
     vless)
       [ -n "$PORT" ] || PORT=$(env_get_from "$VL_ENV_FILE" VLESS_PORT)
       [ -n "$NAME" ] || NAME=$(env_get_from "$VL_ENV_FILE" VLESS_NAME)
@@ -989,9 +938,9 @@ install_proto() {
   # 端口已在 install_all 问过，这里不再重复问，账号/名称/伪装用默认或旧值
   if [ -z "${MX_BATCH:-}" ]; then
     if [ -n "$DOMAIN" ]; then
-      DOMAIN=$(ask_keep "域名（三协议共用，须已解析到本机，回车沿用 $DOMAIN）" "$DOMAIN")
+      DOMAIN=$(ask_keep "域名（两协议共用，须已解析到本机，回车沿用 $DOMAIN）" "$DOMAIN")
     else
-      DOMAIN=$(ask_keep "域名（三协议共用，须已解析到本机，如 mx.example.org）" "")
+      DOMAIN=$(ask_keep "域名（两协议共用，须已解析到本机，如 mx.example.org）" "")
     fi
     PORT=$(ask_keep "端口（可自定义，回车默认 ${PORT:-$(proto_default_port "$proto")}）" "${PORT:-$(proto_default_port "$proto")}")
   fi
@@ -1050,13 +999,12 @@ install_proto() {
         || echo "警告：SNI $SNI 与自己域名 $DOMAIN 不一致，HTTPS 证书是 $DOMAIN 的，探测者校验证书会发现对不上；默认 SNI 应为 $DOMAIN。"
     fi
   fi
-  # 端口冲突：另两协议主端口 / 80 / UDP 跳段，撞上拒绝安装
+  # 端口冲突：另一协议主端口 / 80 / UDP 跳段，撞上拒绝安装
   local conflict
   conflict=$(port_conflict "$proto" "$PORT") || die "$conflict"
 
   case "$proto" in
     mx) echo "证书验证走 HTTP-01，需要 80 端口公网可达（安全组/防火墙放行 80、$PORT 的 TCP 和 UDP，UDP 给 QUIC 用；QUIC 端口跳跃还要放行 UDP 30000-30099，没放行时靠 $PORT/UDP 兜底）。" ;;
-    ss) echo "安全组/防火墙放行 TCP $PORT、UDP $SS_UDP_BASE-$((SS_UDP_BASE + SS_UDP_HOP - 1))（UDP 跳跃段）和 80（证书申请用）。" ;;
     vless) echo "安全组/防火墙放行 TCP $PORT。VLESS 伪装偷自己域名（dest $DEST、SNI $SNI），不用自己的证书、不用放行 80；443 的 HTTPS 伪装站需已放行。" ;;
   esac
 
@@ -1080,13 +1028,6 @@ install_proto() {
     mx)
       pick_cert "$DOMAIN"
       write_mx_env "$DOMAIN" "$USER_NAME" "$PASS" "$PORT" "$NAME" "$CERT" "$KEY"
-      ;;
-    ss)
-      local psk
-      psk=$(ss_psk)
-      [ -n "$psk" ] || psk=$("$SS_BIN" genkey) || die "生成 PSK 失败"
-      pick_cert "$DOMAIN"
-      write_ss_env "$DOMAIN" "$PORT" "$psk" "$NAME" "$CERT" "$KEY"
       ;;
     vless)
       local uuid priv pub sid gen
@@ -1119,15 +1060,15 @@ install_proto() {
   proto_active "$proto" \
     || echo "警告：服务未在运行，请检查服务状态后重跑本脚本。"
 
-  # 证书（HTTPS/SS 共用；VLESS 跳过）。已有 LE 证书只同步不重申请。
+  # 证书（HTTPS 用；VLESS 跳过）。已有 LE 证书只同步不重申请。
   progress 90 "处理证书"
   if [ "$proto" != vless ]; then
     if [ -f "$LE_DIR/live/$DOMAIN/fullchain.pem" ]; then
       sync_shared "$DOMAIN" "$LE_DIR/live/$DOMAIN/fullchain.pem" \
-        "$LE_DIR/live/$DOMAIN/privkey.pem" mx ss
-      echo "证书已由 certbot 管理，自动续期，HTTPS 与 SS 共用同一张。"
+        "$LE_DIR/live/$DOMAIN/privkey.pem" mx
+      echo "证书已由 certbot 管理，自动续期。"
     elif [ -n "${MX_SHARED:-}" ] && [ -f "$MX_SHARED/cert-tried" ]; then
-      echo "证书已在本次全部安装中申请过，不重复申请，HTTPS 与 SS 共用同一张。"
+      echo "证书已在本次全部安装中申请过，不重复申请。"
     else
       [ -n "${MX_SHARED:-}" ] && touch "$MX_SHARED/cert-tried" 2>/dev/null || true
       apply_cert "$DOMAIN" "$EMAIL" || true
@@ -1139,13 +1080,10 @@ install_proto() {
       } | crontab - || echo "警告：证书续期 cron 设置失败，请手动加 certbot renew 定时任务。"
     fi
   else
-    # VLESS 只同步共享域名到其他协议的 env（不碰它们的证书/服务）
-    local p2
-    for p2 in mx ss; do
-      if proto_installed "$p2" && [ "$(proto_domain "$p2")" != "$DOMAIN" ]; then
-        echo "提示：$(proto_label "$p2") 的域名还是 $(proto_domain "$p2")，与本次 $DOMAIN 不一致；三协议共用域名，要统一请编辑 $(proto_label "$p2") 改域名。"
-      fi
-    done
+    # VLESS 只提示共享域名与 HTTPS 不一致（不碰 HTTPS 的证书/服务）
+    if proto_installed mx && [ "$(proto_domain mx)" != "$DOMAIN" ]; then
+      echo "提示：HTTPS 的域名还是 $(proto_domain mx)，与本次 $DOMAIN 不一致；两协议共用域名，要统一请编辑 HTTPS 改域名。"
+    fi
   fi
 
   progress_end
@@ -1162,48 +1100,45 @@ install_proto() {
   print_node "$proto" "  "
   case "$proto" in
     mx) echo ""; echo "提醒：云防火墙/安全组放行 UDP $PORT（QUIC 基础端口）和 UDP 30000-30099（QUIC 端口跳跃段）；跳跃段没放行时客户端靠基础端口连接，不影响使用。" ;;
-    ss) echo ""; echo "提醒：云防火墙/安全组放行 UDP $SS_UDP_BASE-$((SS_UDP_BASE + SS_UDP_HOP - 1))（ss UDP 跳跃段），没放行时 UDP 不通、TCP 不受影响。" ;;
   esac
   echo "以后输入 mx 进菜单（旧 px/mxpx 也可）。"
 }
 
-# 全部安装：HTTPS+SS+VLESS Reality 一次装齐。域名只问一次（三协议
-# 共用，HTTPS/SS 共用同一张证书），三端口各问一次（回车默认/沿用
-# 已装值），其余用默认或沿用旧凭据；已装协议重装更新、凭据不变。
-# 顺序 HTTPS -> SS -> VLESS：VLESS 伪装 dest 默认指本机 HTTPS 端口，
-# HTTPS 先装好 dest 才成立。单协议失败不挡其余，最后汇总三条链接。
+# 全部安装：HTTPS+VLESS Reality 一次装齐。域名只问一次（两协议
+# 共用），两端口各问一次（回车默认/沿用已装值），其余用默认或沿用
+# 旧凭据；已装协议重装更新、凭据不变。
+# 顺序 HTTPS -> VLESS：VLESS 伪装 dest 默认指本机 HTTPS 端口，
+# HTTPS 先装好 dest 才成立。单协议失败不挡另一协议，最后汇总两条链接。
+# 进度条：HTTPS 占总进度 0-50%，VLESS 占 50-100%。
 install_all() {
-  local domain port_mx port_ss port_vl p port failed=""
+  local domain port_mx port_vl p port failed=""
   detect_os
   domain=${DOMAIN:-$(shared_domain)}
   if [ -n "$domain" ]; then
-    domain=$(ask_keep "域名（三协议共用，须已解析到本机，回车沿用 $domain）" "$domain")
+    domain=$(ask_keep "域名（两协议共用，须已解析到本机，回车沿用 $domain）" "$domain")
   else
-    domain=$(ask_keep "域名（三协议共用，须已解析到本机，如 mx.example.org）" "")
+    domain=$(ask_keep "域名（两协议共用，须已解析到本机，如 mx.example.org）" "")
   fi
   valid_domain "$domain" || die "域名不对：$domain（须是已解析到本机的域名）"
   port_mx=$(env_get NODE_PORT); port_mx=${port_mx:-$MX_DEFAULT_PORT}
-  port_ss=$(env_get_from "$SS_ENV_FILE" SS_PORT); port_ss=${port_ss:-$SS_DEFAULT_PORT}
   port_vl=$(env_get_from "$VL_ENV_FILE" VLESS_PORT); port_vl=${port_vl:-$VL_DEFAULT_PORT}
   port_mx=$(ask_keep "HTTPS 端口（可自定义，回车默认 $port_mx）" "$port_mx")
-  port_ss=$(ask_keep "SS 端口（可自定义，回车默认 $port_ss）" "$port_ss")
   port_vl=$(ask_keep "VLESS Reality 端口（可自定义，回车默认 $port_vl）" "$port_vl")
-  for port in "$port_mx" "$port_ss" "$port_vl"; do
+  for port in "$port_mx" "$port_vl"; do
     valid_port "$port" || die "端口不对：$port（1-65535）"
   done
-  [ "$port_mx" != "$port_ss" ] && [ "$port_mx" != "$port_vl" ] && [ "$port_ss" != "$port_vl" ] \
-    || die "三协议端口不能相同：HTTPS $port_mx / SS $port_ss / VLESS Reality $port_vl"
+  [ "$port_mx" != "$port_vl" ] \
+    || die "两协议端口不能相同：HTTPS $port_mx / VLESS Reality $port_vl"
   echo ""
-  echo "全部安装（一个一个顺序安装，装完一个再装下一个）：HTTPS :$port_mx / SS :$port_ss / VLESS Reality :$port_vl，域名 $domain"
-  echo "安全组/防火墙放行 TCP $port_mx、$port_ss、$port_vl、80，UDP $port_mx、30000-30099、31000-31099。"
+  echo "全部安装（一个一个顺序安装，装完一个再装下一个）：HTTPS :$port_mx / VLESS Reality :$port_vl，域名 $domain"
+  echo "安全组/防火墙放行 TCP $port_mx、$port_vl、80，UDP $port_mx、30000-30099。"
   # 严格串行：共享目录复用依赖/源码/证书申请标记，逐个装、逐个确认服务
   MX_SHARED=$(mktemp -d) || die "创建临时目录失败"
   export MX_SHARED
-  for p in mx ss vless; do
+  for p in mx vless; do
     case "$p" in
-      mx) port=$port_mx; PROG_BASE=0; PROG_SPAN=34 ;;
-      ss) port=$port_ss; PROG_BASE=34; PROG_SPAN=33 ;;
-      vless) port=$port_vl; PROG_BASE=67; PROG_SPAN=33 ;;
+      mx) port=$port_mx; PROG_BASE=0; PROG_SPAN=50 ;;
+      vless) port=$port_vl; PROG_BASE=50; PROG_SPAN=50 ;;
     esac
     export PROG_BASE PROG_SPAN
     echo ""
@@ -1229,7 +1164,7 @@ install_all() {
   if [ -n "$failed" ]; then
     echo "全部安装未全部完成，失败：$failed（看上面错误，改好后重新选全部安装，已装好的凭据不变）。"
   else
-    echo "全部安装完成，三条节点链接："
+    echo "全部安装完成，两条节点链接："
   fi
   show_all
   [ -z "$failed" ]
@@ -1250,7 +1185,7 @@ show_all() {
     echo "还没安装任何节点，先选 1 安装节点。"
     return 0
   fi
-  for p in mx ss vless; do
+  for p in mx vless; do
     [ "$first" = 1 ] || echo ""
     first=0
     if proto_installed "$p"; then
@@ -1272,20 +1207,19 @@ edit_proto() { # 协议
   d=$(proto_domain "$proto")
   case "$proto" in
     mx) pt=$(env_get NODE_PORT); nm=$(env_get NODE_NAME) ;;
-    ss) pt=$(env_get_from "$SS_ENV_FILE" SS_PORT); nm=$(env_get_from "$SS_ENV_FILE" SS_NAME) ;;
     vless) pt=$(env_get_from "$VL_ENV_FILE" VLESS_PORT); nm=$(env_get_from "$VL_ENV_FILE" VLESS_NAME) ;;
   esac
   pt=${pt:-$(proto_default_port "$proto")}; nm=${nm:-${d%%.*}}
   echo "当前节点："
   print_node "$proto" "  "
   echo "逐项修改，回车保留原值。"
-  nd=$(ask_keep "域名（三协议共用，改了其他协议同步改；回车保留 $d）" "$d")
+  nd=$(ask_keep "域名（两协议共用，改了其他协议同步改；回车保留 $d）" "$d")
   npt=$(ask_keep "端口（可自定义，回车保留 $pt）" "$pt")
   nnm=$(ask_keep "名称（回车保留 $nm）" "$nm")
   valid_domain "$nd" || { echo "域名不对，未修改。"; return 0; }
   valid_port "$npt" || { echo "端口不对，未修改。"; return 0; }
   valid_name "$nnm" || { echo "名称不对，未修改。"; return 0; }
-  # 端口冲突：另两协议主端口 / 80 / UDP 跳段，撞上拒绝（不写任何配置）
+  # 端口冲突：另一协议主端口 / 80 / UDP 跳段，撞上拒绝（不写任何配置）
   local conflict
   conflict=$(port_conflict "$proto" "$npt") || { echo "$conflict，未修改。"; return 0; }
 
@@ -1302,17 +1236,6 @@ edit_proto() { # 协议
       env_set "$ENV_FILE" NODE_PORT "$npt"
       env_set "$ENV_FILE" NODE_NAME "$nnm"
       vl_sync_mx_port "$npt"
-      ;;
-    ss)
-      local psk npsk
-      psk=$(ss_psk)
-      npsk=$(ask_keep "PSK（回车保留原 PSK）" "$psk")
-      case "$npsk" in ''|*[[:space:]]*|*'$'*|*'`'*|*'"'*|*"'"*|*';'*|*'&'*|*'|'*)
-        echo "PSK 不对，未修改。"; return 0 ;;
-      esac
-      env_set "$SS_ENV_FILE" SS_PSK "$npsk"
-      env_set "$SS_ENV_FILE" SS_PORT "$npt"
-      env_set "$SS_ENV_FILE" SS_NAME "$nnm"
       ;;
     vless)
       local uuid dest sni sid nuuid ndest nsni nsid
@@ -1350,12 +1273,12 @@ edit_proto() { # 协议
   esac
 
   # 共享域名/证书：域名没变且已有 LE 证书，只同步服务定义；否则先临时证书
-  # 起服务再申请真证书（HTTPS/SS 共用），VLESS 改域名也要给 HTTPS/SS 同步
+  # 起服务再申请真证书，VLESS 改域名也要给 HTTPS 同步
   if [ "$nd" = "$d" ] && [ -f "$LE_DIR/live/$nd/fullchain.pem" ]; then
     sync_shared "$nd" "$LE_DIR/live/$nd/fullchain.pem" "$LE_DIR/live/$nd/privkey.pem"
-  elif proto_installed mx || proto_installed ss; then
+  elif proto_installed mx; then
     pick_cert "$nd"
-    sync_shared "$nd" "$CERT" "$KEY" mx ss
+    sync_shared "$nd" "$CERT" "$KEY" mx
     if [ "$CERT" != "$LE_DIR/live/$nd/fullchain.pem" ]; then
       apply_cert "$nd" "" || true
     fi
@@ -1383,8 +1306,9 @@ edit_proto() { # 协议
   print_node "$proto" "  "
 }
 
-# 卸载一个协议：删服务/二进制/env；证书只在没有别的用证书协议时删；
-# mx/px/mxpx 快捷键和配置目录只在三协议都卸完时删
+# 卸载一个协议：删服务/二进制/env；卸载 HTTPS 时删共享域名证书
+# （只有 HTTPS 用证书，VLESS 不用）；mx/px/mxpx 快捷键和配置目录
+# 只在两协议都卸完时删
 uninstall_proto() { # 协议
   local proto=$1 label domain
   label=$(proto_label "$proto")
@@ -1402,8 +1326,7 @@ uninstall_proto() { # 协议
   fi
   stop_proto "$proto"
   rm -f "$(proto_bin "$proto")" "$(proto_env_file "$proto")"
-  if [ "$proto" != vless ] && ! other_tls_installed "$proto" \
-      && [ -n "$domain" ] && command -v certbot >/dev/null 2>&1; then
+  if [ "$proto" = mx ] && [ -n "$domain" ] && command -v certbot >/dev/null 2>&1; then
     certbot delete --cert-name "$domain" --non-interactive 2>/dev/null || true
   fi
   if ! any_installed; then
@@ -1411,14 +1334,30 @@ uninstall_proto() { # 协议
     rm -f "$SHORTCUT" "$SHORTCUT_ALIAS" "$SHORTCUT_ALIAS_OLD"
     echo "已卸载 $label（服务、二进制、配置、证书和 mx/px/mxpx 快捷键全部删除）"
   else
-    echo "已卸载 $label（服务、二进制、配置已删除；其他协议和共享证书保留）"
+    echo "已卸载 $label（服务、二进制、配置已删除；其他协议保留）"
+  fi
+}
+
+# 只清旧版 SS 残留（uninstall ss）：SS 已移除，不再有 SS 节点可卸，
+# 此入口仅为清掉旧装的 mx-ss/ssplus 服务、二进制与 ss.env。
+uninstall_legacy_ss() {
+  cleanup_legacy_ss
+  if ! any_installed; then
+    case "$CFG_DIR" in ''|/) die "配置目录异常（$CFG_DIR），拒绝卸载删除" ;; esac
+    rm -rf "$CFG_DIR"
+    rm -f "$SHORTCUT" "$SHORTCUT_ALIAS" "$SHORTCUT_ALIAS_OLD"
+    echo "已清理旧版 SS 服务残留（mx-ss/ssplus 服务、二进制、配置和 mx/px/mxpx 快捷键全部删除）"
+  else
+    echo "已清理旧版 SS 服务残留（mx-ss/ssplus 服务、二进制、ss.env 已删除；HTTPS/VLESS Reality 保留）"
   fi
 }
 
 uninstall_all() {
   local p
   UNINSTALL_ALL=1
-  for p in mx ss vless; do
+  # 全卸顺带清旧版 SS 服务残留（SS 已移除，旧装可能还留着）
+  cleanup_legacy_ss
+  for p in mx vless; do
     proto_installed "$p" || [ -f "$(proto_bin "$p")" ] || continue
     uninstall_proto "$p"
   done
@@ -1430,35 +1369,35 @@ uninstall_all() {
   fi
 }
 
-# 二级选协议：动作名；选完把协议名打到 stdout（菜单走 stderr），返回选 4 时输出空
+# 二级选协议：动作名；选完把协议名打到 stdout（菜单走 stderr），返回时输出空
+# 安装/查看：1 HTTPS / 2 VLESS Reality / 3 全部 / 4 返回
+# 编辑/卸载：1 HTTPS / 2 VLESS Reality / 3 返回
 pick_proto() {
   local choice
   while true; do
     echo "" >&2
     echo "$1哪个协议？" >&2
     echo "1. HTTPS（默认端口 $MX_DEFAULT_PORT）" >&2
-    echo "2. SS（默认端口 $SS_DEFAULT_PORT）" >&2
-    echo "3. VLESS Reality（默认端口 $VL_DEFAULT_PORT）" >&2
+    echo "2. VLESS Reality（默认端口 $VL_DEFAULT_PORT）" >&2
     if [ "$1" = "安装" ]; then
-      echo "4. 全部安装" >&2
-      echo "5. 返回" >&2
-      printf "请选择 [1-5]: " >&2
-    elif [ "$1" = "查看" ]; then
-      echo "4. 全部查看" >&2
-      echo "5. 返回" >&2
-      printf "请选择 [1-5]: " >&2
-    else
+      echo "3. 全部安装" >&2
       echo "4. 返回" >&2
       printf "请选择 [1-4]: " >&2
+    elif [ "$1" = "查看" ]; then
+      echo "3. 全部查看" >&2
+      echo "4. 返回" >&2
+      printf "请选择 [1-4]: " >&2
+    else
+      echo "3. 返回" >&2
+      printf "请选择 [1-3]: " >&2
     fi
     read -r choice || return 0
     case "$choice" in
       1) echo mx; return 0 ;;
-      2) echo ss; return 0 ;;
-      3) echo vless; return 0 ;;
-      4) if [ "$1" = "安装" ] || [ "$1" = "查看" ]; then echo all; else echo ""; fi; return 0 ;;
-      5) if [ "$1" = "安装" ] || [ "$1" = "查看" ]; then echo ""; return 0; fi
-         echo "输入不对，请输入 1-4" >&2 ;;
+      2) echo vless; return 0 ;;
+      3) if [ "$1" = "安装" ] || [ "$1" = "查看" ]; then echo all; else echo ""; fi; return 0 ;;
+      4) if [ "$1" = "安装" ] || [ "$1" = "查看" ]; then echo ""; return 0; fi
+         echo "输入不对，请输入 1-3" >&2 ;;
       *) echo "输入不对" >&2 ;;
     esac
   done
@@ -1511,10 +1450,10 @@ menu() {
 usage() {
   echo "用法："
   echo "  bash install-mx.sh            进编号菜单（安装后输入 mx 进菜单，旧 px/mxpx 也可）"
-  echo "  bash install-mx.sh --proto mx|ss|vless|all [--domain 域名] [--port 端口] [--user 账号] [--pass 密码] [--email 邮箱] [--name 节点名] [--dest 伪装站:443] [--sni 域名]"
-  echo "  --proto all = HTTPS+SS+VLESS Reality 全部安装（域名共用，端口各默认/可改）"
-  echo "  bash install-mx.sh uninstall [mx|ss|vless]  卸载（不带协议=全卸）"
-  echo "默认端口：HTTPS $MX_DEFAULT_PORT / SS $SS_DEFAULT_PORT / VLESS Reality $VL_DEFAULT_PORT"
+  echo "  bash install-mx.sh --proto mx|vless|all [--domain 域名] [--port 端口] [--user 账号] [--pass 密码] [--email 邮箱] [--name 节点名] [--dest 伪装站:443] [--sni 域名]"
+  echo "  --proto all = HTTPS+VLESS Reality 全部安装（域名共用，端口各默认/可改）"
+  echo "  bash install-mx.sh uninstall [mx|vless]  卸载（不带协议=全卸并清旧 SS 残留；uninstall ss 只清旧 SS 残留）"
+  echo "默认端口：HTTPS $MX_DEFAULT_PORT / VLESS Reality $VL_DEFAULT_PORT"
   echo "VLESS 伪装默认偷自己域名：dest=自己域名:443（本机 HTTPS 伪装站）、SNI=自己域名，装时自动沿用已装共享域名；HTTPS 占 443 防回环。"
 }
 
@@ -1523,8 +1462,9 @@ if [ "$ARG_COUNT" -ge 1 ] && [ "$1" = "uninstall" ]; then
   case "${2:-}" in
     "") uninstall_all ;;
     mx|px|mxpx) uninstall_proto mx ;;
-    ss|vless) uninstall_proto "$2" ;;
-    *) usage >&2; die "未知协议 ${2:-}（mx|ss|vless，旧 px/mxpx 同 mx）" ;;
+    vless) uninstall_proto vless ;;
+    ss) uninstall_legacy_ss ;;
+    *) usage >&2; die "未知协议 ${2:-}（mx|vless，旧 px/mxpx 同 mx；ss 仅清旧残留）" ;;
   esac
   exit 0
 fi
@@ -1552,8 +1492,9 @@ while [ $# -gt 0 ]; do
 done
 case "$PROTO" in
   px|mxpx) PROTO=mx ;;
-  mx|ss|vless|all) ;;
-  *) usage >&2; die "未知协议 $PROTO（mx|ss|vless|all，旧 px/mxpx 同 mx）" ;;
+  mx|vless|all) ;;
+  ss) usage >&2; die "SS 协议已移除，只剩 HTTPS / VLESS Reality（--proto mx|vless|all）；清旧 SS 残留用 uninstall ss" ;;
+  *) usage >&2; die "未知协议 $PROTO（mx|vless|all，旧 px/mxpx 同 mx）" ;;
 esac
 
 # 无参数进编号菜单；带参数直接安装所选协议
