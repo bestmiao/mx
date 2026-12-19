@@ -2,9 +2,10 @@
 # MX / SS / VLESS Reality 三协议统一一键安装（自研 Go 核心，源码编译）
 # 用法：
 #   无参数运行进编号菜单；安装后输入 mx 进菜单（旧命令 px/mxpx 也可）
-#   菜单 1 安装节点 -> 二级选协议：1 HTTPS / 2 SS / 3 VLESS Reality
+#   菜单 1 安装节点 -> 二级选协议：1 HTTPS / 2 SS / 3 VLESS Reality / 4 全部安装 / 5 返回
 #   查看 / 编辑 / 卸载同样先选协议；5 开启BBR；6 退出脚本
-#   bash install-mx.sh --proto mx|ss|vless [--domain 域名] [--port 端口]
+#   bash install-mx.sh --proto mx|ss|vless|all [--domain 域名] [--port 端口]
+#       （all=三协议全部安装，域名问一次、三端口各问一次回车默认）
 #       [--user 账号] [--pass 密码] [--email 邮箱] [--name 节点名]
 #       [--dest 伪装站:443] [--sni 域名]         （不带 --proto 默认 mx，旧 --proto px/mxpx 同 mx 兼容旧用法；
 #       VLESS 默认 dest=自己域名:443、SNI=自己域名，一般不用传 --dest/--sni）
@@ -896,16 +897,24 @@ install_proto() {
       ;;
   esac
 
-  # 交互提问（回车用默认值/沿用旧值）
-  if [ -n "$DOMAIN" ]; then
-    DOMAIN=$(ask_keep "域名（三协议共用，须已解析到本机，回车沿用 $DOMAIN）" "$DOMAIN")
-  else
-    DOMAIN=$(ask_keep "域名（三协议共用，须已解析到本机，如 mx.example.org）" "")
+  # 交互提问（回车用默认值/沿用旧值）；全部安装（MX_BATCH）时域名与
+  # 端口已在 install_all 问过，这里不再重复问，账号/名称/伪装用默认或旧值
+  if [ -z "${MX_BATCH:-}" ]; then
+    if [ -n "$DOMAIN" ]; then
+      DOMAIN=$(ask_keep "域名（三协议共用，须已解析到本机，回车沿用 $DOMAIN）" "$DOMAIN")
+    else
+      DOMAIN=$(ask_keep "域名（三协议共用，须已解析到本机，如 mx.example.org）" "")
+    fi
+    PORT=$(ask_keep "端口（可自定义，回车默认 ${PORT:-$(proto_default_port "$proto")}）" "${PORT:-$(proto_default_port "$proto")}")
   fi
-  PORT=$(ask_keep "端口（可自定义，回车默认 ${PORT:-$(proto_default_port "$proto")}）" "${PORT:-$(proto_default_port "$proto")}")
+  PORT=${PORT:-$(proto_default_port "$proto")}
   NAME=${NAME:-${DOMAIN%%.*}}
   if [ "$proto" = mx ]; then
-    USER_NAME=$(ask_keep "账号（回车默认 ${USER_NAME:-$DEFAULT_USER}）" "${USER_NAME:-$DEFAULT_USER}")
+    if [ -n "${MX_BATCH:-}" ]; then
+      USER_NAME=${USER_NAME:-$DEFAULT_USER}
+    else
+      USER_NAME=$(ask_keep "账号（回车默认 ${USER_NAME:-$DEFAULT_USER}）" "${USER_NAME:-$DEFAULT_USER}")
+    fi
   fi
   if [ "$proto" = vless ]; then
     # 默认偷自己域名：dest=域名:MX端口（MX 默认 443 本机伪装站）、
@@ -919,8 +928,10 @@ install_proto() {
       SNI=$DOMAIN
     fi
     SNI=${SNI:-$DOMAIN}
-    DEST=$(ask_keep "伪装站（回车默认偷自己域名 $DEST，即本机 HTTPS 伪装站）" "$DEST")
-    SNI=$(ask_keep "SNI（回车默认自己域名 $SNI）" "$SNI")
+    if [ -z "${MX_BATCH:-}" ]; then
+      DEST=$(ask_keep "伪装站（回车默认偷自己域名 $DEST，即本机 HTTPS 伪装站）" "$DEST")
+      SNI=$(ask_keep "SNI（回车默认自己域名 $SNI）" "$SNI")
+    fi
   fi
 
   # 校验
@@ -1050,6 +1061,55 @@ install_proto() {
     ss) echo ""; echo "提醒：云防火墙/安全组放行 UDP $SS_UDP_BASE-$((SS_UDP_BASE + SS_UDP_HOP - 1))（ss UDP 跳跃段），没放行时 UDP 不通、TCP 不受影响。" ;;
   esac
   echo "以后输入 mx 进菜单（旧 px/mxpx 也可）。"
+}
+
+# 全部安装：HTTPS+SS+VLESS Reality 一次装齐。域名只问一次（三协议
+# 共用，HTTPS/SS 共用同一张证书），三端口各问一次（回车默认/沿用
+# 已装值），其余用默认或沿用旧凭据；已装协议重装更新、凭据不变。
+# 顺序 HTTPS -> SS -> VLESS：VLESS 伪装 dest 默认指本机 HTTPS 端口，
+# HTTPS 先装好 dest 才成立。单协议失败不挡其余，最后汇总三条链接。
+install_all() {
+  local domain port_mx port_ss port_vl p port failed=""
+  detect_os
+  domain=${DOMAIN:-$(shared_domain)}
+  if [ -n "$domain" ]; then
+    domain=$(ask_keep "域名（三协议共用，须已解析到本机，回车沿用 $domain）" "$domain")
+  else
+    domain=$(ask_keep "域名（三协议共用，须已解析到本机，如 mx.example.org）" "")
+  fi
+  valid_domain "$domain" || die "域名不对：$domain（须是已解析到本机的域名）"
+  port_mx=$(env_get NODE_PORT); port_mx=${port_mx:-$MX_DEFAULT_PORT}
+  port_ss=$(env_get_from "$SS_ENV_FILE" SS_PORT); port_ss=${port_ss:-$SS_DEFAULT_PORT}
+  port_vl=$(env_get_from "$VL_ENV_FILE" VLESS_PORT); port_vl=${port_vl:-$VL_DEFAULT_PORT}
+  port_mx=$(ask_keep "HTTPS 端口（可自定义，回车默认 $port_mx）" "$port_mx")
+  port_ss=$(ask_keep "SS 端口（可自定义，回车默认 $port_ss）" "$port_ss")
+  port_vl=$(ask_keep "VLESS Reality 端口（可自定义，回车默认 $port_vl）" "$port_vl")
+  for port in "$port_mx" "$port_ss" "$port_vl"; do
+    valid_port "$port" || die "端口不对：$port（1-65535）"
+  done
+  [ "$port_mx" != "$port_ss" ] && [ "$port_mx" != "$port_vl" ] && [ "$port_ss" != "$port_vl" ] \
+    || die "三协议端口不能相同：HTTPS $port_mx / SS $port_ss / VLESS Reality $port_vl"
+  echo ""
+  echo "全部安装：HTTPS :$port_mx / SS :$port_ss / VLESS Reality :$port_vl，域名 $domain"
+  echo "安全组/防火墙放行 TCP $port_mx、$port_ss、$port_vl、80，UDP $port_mx、30000-30099、31000-31099。"
+  for p in mx ss vless; do
+    case "$p" in
+      mx) port=$port_mx ;; ss) port=$port_ss ;; vless) port=$port_vl ;;
+    esac
+    echo ""
+    echo "==== 安装 $(proto_label "$p") ===="
+    ( DOMAIN="$domain" PORT="$port" USER_NAME="" PASS="" EMAIL="${EMAIL:-}" \
+        NAME="" DEST="" SNI="" MX_BATCH=1; install_proto "$p" ) \
+      || failed="$failed $(proto_label "$p")"
+  done
+  echo ""
+  if [ -n "$failed" ]; then
+    echo "全部安装未全部完成，失败：$failed（看上面错误，改好后重新选全部安装，已装好的凭据不变）。"
+  else
+    echo "全部安装完成，三条节点链接："
+  fi
+  show_all
+  [ -z "$failed" ]
 }
 
 # ---- 查看 / 编辑 / 卸载（按协议）----
@@ -1256,7 +1316,11 @@ pick_proto() {
     echo "1. HTTPS（默认端口 $MX_DEFAULT_PORT）" >&2
     echo "2. SS（默认端口 $SS_DEFAULT_PORT）" >&2
     echo "3. VLESS Reality（默认端口 $VL_DEFAULT_PORT）" >&2
-    if [ "$1" = "查看" ]; then
+    if [ "$1" = "安装" ]; then
+      echo "4. 全部安装" >&2
+      echo "5. 返回" >&2
+      printf "请选择 [1-5]: " >&2
+    elif [ "$1" = "查看" ]; then
       echo "4. 全部查看" >&2
       echo "5. 返回" >&2
       printf "请选择 [1-5]: " >&2
@@ -1269,8 +1333,8 @@ pick_proto() {
       1) echo mx; return 0 ;;
       2) echo ss; return 0 ;;
       3) echo vless; return 0 ;;
-      4) if [ "$1" = "查看" ]; then echo all; else echo ""; fi; return 0 ;;
-      5) if [ "$1" = "查看" ]; then echo ""; return 0; fi
+      4) if [ "$1" = "安装" ] || [ "$1" = "查看" ]; then echo all; else echo ""; fi; return 0 ;;
+      5) if [ "$1" = "安装" ] || [ "$1" = "查看" ]; then echo ""; return 0; fi
          echo "输入不对，请输入 1-4" >&2 ;;
       *) echo "输入不对" >&2 ;;
     esac
@@ -1293,7 +1357,10 @@ menu() {
     # 每项在子 shell 里跑：单项失败（die/set -e）只回到菜单，不把整个脚本带走
     case "$choice" in
       1) proto=$(pick_proto "安装")
-         if [ -n "$proto" ]; then
+         if [ "$proto" = "all" ]; then
+           ( DOMAIN="" PORT="" USER_NAME="" PASS="" EMAIL="" NAME="" DEST="" SNI=""; install_all ) \
+             || echo "全部安装未全部完成，看上面错误；改好后重新选 1。"
+         elif [ -n "$proto" ]; then
            ( DOMAIN="" PORT="" USER_NAME="" PASS="" EMAIL="" NAME="" DEST="" SNI=""; install_proto "$proto" ) \
              || echo "安装未完成，看上面错误；改好后重新选 1。"
          fi ;;
@@ -1321,7 +1388,8 @@ menu() {
 usage() {
   echo "用法："
   echo "  bash install-mx.sh            进编号菜单（安装后输入 mx 进菜单，旧 px/mxpx 也可）"
-  echo "  bash install-mx.sh --proto mx|ss|vless [--domain 域名] [--port 端口] [--user 账号] [--pass 密码] [--email 邮箱] [--name 节点名] [--dest 伪装站:443] [--sni 域名]"
+  echo "  bash install-mx.sh --proto mx|ss|vless|all [--domain 域名] [--port 端口] [--user 账号] [--pass 密码] [--email 邮箱] [--name 节点名] [--dest 伪装站:443] [--sni 域名]"
+  echo "  --proto all = HTTPS+SS+VLESS Reality 全部安装（域名共用，端口各默认/可改）"
   echo "  bash install-mx.sh uninstall [mx|ss|vless]  卸载（不带协议=全卸）"
   echo "默认端口：HTTPS $MX_DEFAULT_PORT / SS $SS_DEFAULT_PORT / VLESS Reality $VL_DEFAULT_PORT"
   echo "VLESS 伪装默认偷自己域名：dest=自己域名:443（本机 HTTPS 伪装站）、SNI=自己域名，装时自动沿用已装共享域名；HTTPS 占 443 防回环。"
@@ -1361,13 +1429,15 @@ while [ $# -gt 0 ]; do
 done
 case "$PROTO" in
   px|mxpx) PROTO=mx ;;
-  mx|ss|vless) ;;
-  *) usage >&2; die "未知协议 $PROTO（mx|ss|vless，旧 px/mxpx 同 mx）" ;;
+  mx|ss|vless|all) ;;
+  *) usage >&2; die "未知协议 $PROTO（mx|ss|vless|all，旧 px/mxpx 同 mx）" ;;
 esac
 
 # 无参数进编号菜单；带参数直接安装所选协议
 if [ "$ARG_COUNT" -eq 0 ]; then
   menu
+elif [ "$PROTO" = "all" ]; then
+  install_all
 else
   install_proto "$PROTO"
 fi
