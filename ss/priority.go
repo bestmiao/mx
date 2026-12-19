@@ -1,0 +1,211 @@
+package ss
+
+// 游戏流量优先（无设置项，界面不变）：小包 UDP 先发，大流量
+// TCP 让路。yamux 的发送队列是 FIFO 且单帧可达整个窗口，
+// 大 TCP 的 32KiB 块排在游戏 UDP 帧前面就是队头阻塞。
+// 做法：每个会话一个 gameGate——
+//   - UDP 写包先登记（pending/last），不排队、不限速；
+//   - TCP 大写（>1400B）切成 4KiB 分片逐片发，每片发前若
+//     有 UDP 正在发就短暂让路（上限 3ms，防 UDP 卡死时
+//     TCP 饿死）；
+//   - 同时在途的 TCP 分片最多 4 片（16KiB），其余在本地
+//     等，不进 yamux/内核发送队列堵 UDP；
+//   - 小 TCP 写（<=1400B，交互/游戏 TCP）不切分不限流。
+// 下载方向同理：服务端 relay 写回客户端走同一 gate，
+// UDP 回包登记后大下载分片让路。
+
+import (
+	"io"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	gameSmallWrite = 1400
+	gameFragment   = 4096
+	gameBulkSlots  = 4
+	gameYieldMax   = 3 * time.Millisecond
+)
+
+type gameGate struct {
+	pending atomic.Int32
+	lastUDP atomic.Int64 // unix nano
+	sem     chan struct{}
+}
+
+func newGameGate() *gameGate { return newGameGateSlots(gameBulkSlots) }
+
+func newGameGateSlots(slots int) *gameGate {
+	if slots < 1 {
+		slots = 1
+	}
+	return &gameGate{sem: make(chan struct{}, slots)}
+}
+
+// udpStart/udpEnd bracket one UDP packet write.
+func (g *gameGate) udpStart() {
+	if g == nil {
+		return
+	}
+	g.pending.Add(1)
+	g.lastUDP.Store(time.Now().UnixNano())
+}
+
+func (g *gameGate) udpEnd() {
+	if g == nil {
+		return
+	}
+	g.lastUDP.Store(time.Now().UnixNano())
+	g.pending.Add(-1)
+}
+
+// noteUDP records UDP activity without a bracketed write
+// (server side: a game packet just arrived / a reply is due).
+func (g *gameGate) noteUDP() {
+	if g != nil {
+		g.lastUDP.Store(time.Now().UnixNano())
+	}
+}
+
+// yieldToUDP briefly holds a bulk fragment while a UDP packet
+// is being written, so the packet enters the send queue first.
+func (g *gameGate) yieldToUDP() {
+	if g == nil || g.pending.Load() == 0 {
+		return
+	}
+	deadline := time.Now().Add(gameYieldMax)
+	for g.pending.Load() > 0 && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Microsecond)
+	}
+}
+
+// bulkWriter fragments large writes and bounds in-flight bulk.
+type bulkWriter struct {
+	w    io.Writer
+	gate *gameGate
+	// extra, when set, only contributes UDP-yield checks
+	// (server: per-session gate + global UDP activity).
+	extra *gameGate
+	mu    sync.Mutex
+}
+
+func (b *bulkWriter) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(p) <= gameSmallWrite || b.gate == nil {
+		return b.w.Write(p)
+	}
+	total := 0
+	for total < len(p) {
+		chunk := p[total:]
+		if len(chunk) > gameFragment {
+			chunk = chunk[:gameFragment]
+		}
+		b.gate.yieldToUDP()
+		b.extra.yieldToUDP()
+		b.gate.sem <- struct{}{}
+		n, err := gameWriteFull(b.w, chunk)
+		<-b.gate.sem
+		total += n
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			return total, io.ErrShortWrite
+		}
+	}
+	return total, nil
+}
+
+func gameWriteFull(w io.Writer, p []byte) (int, error) {
+	total := 0
+	for total < len(p) {
+		n, err := w.Write(p[total:])
+		total += n
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			return total, io.ErrShortWrite
+		}
+	}
+	return total, nil
+}
+
+// bulkConn is a TCP stream conn whose large writes yield to UDP.
+type bulkConn struct {
+	net.Conn
+	bw *bulkWriter
+}
+
+// bulkWriterFor is wrapBulk for a plain io.Writer (server
+// relay streams that are not net.Conn), with an optional
+// extra gate for UDP-yield checks.
+func bulkWriterFor(w io.Writer, gate, extra *gameGate) io.Writer {
+	if gate == nil {
+		return w
+	}
+	return &bulkWriter{w: w, gate: gate, extra: extra}
+}
+
+func (g *gameGate) wrapBulk(c net.Conn) net.Conn {
+	if g == nil || c == nil {
+		return c
+	}
+	return &bulkConn{Conn: c, bw: &bulkWriter{w: c, gate: g}}
+}
+
+func (c *bulkConn) Write(p []byte) (int, error) { return c.bw.Write(p) }
+
+// ReadFrom must not bypass fragmentation via an embedded
+// ReaderFrom (tls.Conn / TCPConn have one).
+func (c *bulkConn) ReadFrom(r io.Reader) (int64, error) {
+	return io.CopyBuffer(struct{ io.Writer }{c}, r, make([]byte, 32*1024))
+}
+
+func (c *bulkConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+// udpPriorityConn marks every write as game UDP on the gate.
+type udpPriorityConn struct {
+	net.Conn
+	gate *gameGate
+}
+
+func (g *gameGate) wrapUDP(c net.Conn) net.Conn {
+	if g == nil || c == nil {
+		return c
+	}
+	return &udpPriorityConn{Conn: c, gate: g}
+}
+
+func (c *udpPriorityConn) Write(p []byte) (int, error) {
+	c.gate.udpStart()
+	defer c.gate.udpEnd()
+	return c.Conn.Write(p)
+}
+
+func (c *udpPriorityConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+// gameGateHolder lazily creates the per-session gate so
+// session structs need no constructor changes.
+type gameGateHolder struct {
+	once sync.Once
+	gate *gameGate
+}
+
+func (h *gameGateHolder) get() *gameGate {
+	h.once.Do(func() { h.gate = newGameGate() })
+	return h.gate
+}

@@ -646,6 +646,10 @@ func tuneTCPConn(c net.Conn) {
 
 // relayBufPool 复用转发缓冲：io.Copy 每次分配 32KiB，隧道/流
 // 数量多时是主要分配来源。
+// classicGameGate 是 classic CONNECT/POST /udp 共用的游戏
+// 优先 gate（无会话概念时用全局，槽位放宽防多客户端互堵）。
+var classicGameGate = newGameGateSlots(16)
+
 var relayBufPool = sync.Pool{
 	New: func() any {
 		b := make([]byte, 32*1024)
@@ -690,7 +694,11 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 		tuneTCPConn(target)
 		done := make(chan struct{}, 2)
 		go func() { relayCopy(target, stream); closeWrite(target); done <- struct{}{} }()
-		go func() { relayCopy(stream, target); closeWrite(stream); done <- struct{}{} }()
+		go func() {
+			relayCopy(bulkWriterFor(stream, classicGameGate, nil), target)
+			closeWrite(stream)
+			done <- struct{}{}
+		}()
 		<-done
 		waitRelay(done, 30*time.Second)
 		return
@@ -724,7 +732,11 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	done := make(chan struct{}, 2)
 	go func() { relayCopy(target, client); closeWrite(target); done <- struct{}{} }()
-	go func() { relayCopy(client, target); closeWrite(client); done <- struct{}{} }()
+	go func() {
+		relayCopy(bulkWriterFor(client, classicGameGate, nil), target)
+		closeWrite(client)
+		done <- struct{}{}
+	}()
 	<-done
 	waitRelay(done, 30*time.Second)
 }
@@ -901,6 +913,7 @@ type udpFrameConn interface {
 }
 
 type udpChannel struct {
+	game   *gameGate // 游戏优先 gate（会话或 classic 全局）
 	client udpFrameConn
 	// sendFrame 非空时（QUIC datagram 通道）回包帧走它发送，不写 client；
 	// 此时 client 为 nil。发送失败（多半是帧超过 datagram 上限）只丢包，
@@ -976,6 +989,8 @@ func (c *udpChannel) writeFrame(sid uint32, src *net.UDPAddr, payload []byte) {
 	binary.BigEndian.PutUint16(frame[off+2:off+4], uint16(len(payload)))
 	copy(frame[off+4:], payload)
 
+	c.game.udpStart()
+	defer c.game.udpEnd()
 	if c.sendFrame != nil {
 		c.sendFrame(frame) // 失败丢包（datagram 语义），不关通道
 		return
@@ -1164,7 +1179,7 @@ func newUDPChannel(client udpFrameConn) *udpChannel {
 func handleUDP(w http.ResponseWriter, r *http.Request) {
 	// HTTP/3 POST /udp：回 200 后整条 h3 流跑既有 UDP 帧循环。
 	if stream, ok := h3Stream(w, r); ok {
-		serveUDPFrames(stream, stream)
+		serveUDPFrames(stream, stream, classicGameGate)
 		return
 	}
 	hj, ok := w.(http.Hijacker)
@@ -1186,14 +1201,15 @@ func handleUDP(w http.ResponseWriter, r *http.Request) {
 		client.Close()
 		return
 	}
-	serveUDPFrames(reader, client)
+	serveUDPFrames(reader, client, classicGameGate)
 }
 
 // serveUDPFrames 是可复用的 UDP 帧循环：/udp 端点和 evo 的 type2 流
 // （yamux / QUIC）共用。reader 是帧的来源（可能带缓冲），clientConn 是
 // 回包与 deadline 的落点。返回时关闭通道（连带 clientConn 与全部 session）。
-func serveUDPFrames(reader io.Reader, clientConn udpFrameConn) {
+func serveUDPFrames(reader io.Reader, clientConn udpFrameConn, gate *gameGate) {
 	ch := newUDPChannel(clientConn)
+	ch.game = gate
 	defer ch.close()
 	go ch.reapLoop()
 	var payloadBuf []byte // 跨帧复用：dispatch 同步 WriteTo 后即可覆盖

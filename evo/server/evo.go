@@ -111,12 +111,13 @@ func serveYamux(conn net.Conn) {
 		return
 	}
 	defer session.Close()
+	gate := newGameGate() // 本会话游戏优先：UDP 帧先发
 	for {
 		stream, err := session.AcceptStream()
 		if err != nil {
 			return
 		}
-		go handleNodeStream(stream)
+		go handleNodeStream(stream, gate)
 	}
 }
 
@@ -130,7 +131,7 @@ type nodeStream interface {
 	Close() error
 }
 
-func handleNodeStream(stream nodeStream) {
+func handleNodeStream(stream nodeStream, gate *gameGate) {
 	// 流头须尽快发完，防慢速占流
 	stream.SetReadDeadline(time.Now().Add(30 * time.Second))
 	head, err := mxevo.ReadStreamHeader(stream)
@@ -141,9 +142,9 @@ func handleNodeStream(stream nodeStream) {
 	stream.SetReadDeadline(time.Time{})
 	switch head.Type {
 	case mxevo.StreamTypeTCP:
-		serveTCPStream(stream, head.Host, head.Port)
+		serveTCPStream(stream, head.Host, head.Port, gate)
 	case mxevo.StreamTypeUDP:
-		serveUDPFrames(stream, stream)
+		serveUDPFrames(stream, stream, gate)
 	default:
 		// auth 流只在 QUIC 连接建立时用；/evo 已由 HTTP 认证，
 		// 会话内再来 type0 一律关流。
@@ -151,7 +152,7 @@ func handleNodeStream(stream nodeStream) {
 	}
 }
 
-func serveTCPStream(stream nodeStream, host string, port uint16) {
+func serveTCPStream(stream nodeStream, host string, port uint16, gate *gameGate) {
 	target, err := dialTarget(host, strconv.Itoa(int(port)))
 	if err != nil {
 		stream.Write([]byte{1})
@@ -169,7 +170,7 @@ func serveTCPStream(stream nodeStream, host string, port uint16) {
 		closeWrite(target)
 		done <- struct{}{}
 	}()
-	relayCopy(stream, target)
+	relayCopy(bulkWriterFor(stream, gate, nil), target)
 	closeWriteStream(stream)
 	waitRelay(done, 30*time.Second)
 }
@@ -339,7 +340,9 @@ func handleQUICConn(conn *quic.Conn, ip string) {
 
 	// datagram 通道先建好，未认证前收到的 datagram 直接丢弃。
 	var authed atomic.Bool
+	gate := newGameGate() // 本 QUIC 连接游戏优先 gate
 	dgCh := newUDPChannel(nil)
+	dgCh.game = gate
 	dgCh.sendFrame = conn.SendDatagram
 	defer dgCh.close()
 	go dgCh.reapLoop()
@@ -397,6 +400,6 @@ func handleQUICConn(conn *quic.Conn, ip string) {
 		if err != nil {
 			return
 		}
-		go handleNodeStream(stream)
+		go handleNodeStream(stream, gate)
 	}
 }
