@@ -681,6 +681,20 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 		writeNginxError(w, http.StatusBadGateway, nginx502Body)
 		return
 	}
+	// HTTP/3 CONNECT：回 200（HEADERS 帧，不写 HTTP/1.1 状态行）
+	// 后整条 h3 流即隧道，raw relay 与 TCP 版一致（DATA 帧由
+	// http3 层组/解，上层是纯字节流）。
+	if stream, ok := h3Stream(w, r); ok {
+		defer stream.Close()
+		defer target.Close()
+		tuneTCPConn(target)
+		done := make(chan struct{}, 2)
+		go func() { relayCopy(target, stream); closeWrite(target); done <- struct{}{} }()
+		go func() { relayCopy(stream, target); closeWrite(stream); done <- struct{}{} }()
+		<-done
+		waitRelay(done, 30*time.Second)
+		return
+	}
 	hj, ok := w.(http.Hijacker)
 	if !ok {
 		target.Close()
@@ -1148,6 +1162,11 @@ func newUDPChannel(client udpFrameConn) *udpChannel {
 }
 
 func handleUDP(w http.ResponseWriter, r *http.Request) {
+	// HTTP/3 POST /udp：回 200 后整条 h3 流跑既有 UDP 帧循环。
+	if stream, ok := h3Stream(w, r); ok {
+		serveUDPFrames(stream, stream)
+		return
+	}
 	hj, ok := w.(http.Hijacker)
 	if !ok {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -1376,6 +1395,9 @@ func rejectAuth(w http.ResponseWriter, r *http.Request, ip string, presented boo
 
 // ---------- 主处理 ----------
 func handler(w http.ResponseWriter, r *http.Request) {
+	// h3 启用时统一宣告 Alt-Svc（伪装站/407/错误页都带，与真
+	// 支持 h3 的站点一致；见 h3.go）。
+	setAltSvcHeader(w)
 	ip := clientIP(r)
 	if isBanned(ip) {
 		// 封禁期间对外回应与未认证完全一致（伪装站），正确认证也不提供代理，
@@ -1602,6 +1624,13 @@ func main() {
 		// 警告，全部失败才 fatal（见 startQUIC）。
 		if err := startQUIC(tlsCfg); err != nil {
 			log.Fatalf("quic listen: %v", err)
+		}
+	}
+	if *evoEnabled && *h3ListenAddr != "" {
+		// 真 HTTP/3（明文 UDP，与 TCP 共用 handler/证书）；
+		// 绑定失败 fatal，与 QUIC 全部失败口径一致（见 h3.go）。
+		if err := startH3(tlsCfg); err != nil {
+			log.Fatalf("h3 listen: %v", err)
 		}
 	}
 	srv := &http.Server{

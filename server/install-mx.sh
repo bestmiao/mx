@@ -12,7 +12,7 @@
 #       VLESS 默认 dest=自己域名:443、SNI=自己域名，一般不用传 --dest/--sni）
 #   bash install-mx.sh uninstall [mx|vless]   （不带协议=两协议全卸，并清理旧版
 #       SS 服务残留 mx-ss/ssplus，见 cleanup_legacy_ss；uninstall ss 只清该残留）
-# 默认端口：HTTPS 443（TCP+UDP，QUIC 跳跃 UDP 30000-30099）
+# 默认端口：HTTPS 443（TCP + UDP 真 HTTP/3，混淆 QUIC 只走跳跃 UDP 30000-30099）
 #           VLESS Reality 8443（TCP）
 # 域名共享：两协议共用一个域名；HTTPS 用 Let's Encrypt 证书
 #   （certbot HTTP-01 自动申请/续期，改域名时同步更新两个服务）；
@@ -432,7 +432,10 @@ proto_exec_args() {
     mx)
       pt=$(env_get NODE_PORT); pt=${pt:-$MX_DEFAULT_PORT}
       cert=$(env_get NODE_CERT); key=$(env_get NODE_KEY)
-      echo "-listen :$pt -quic-listen :$pt -quic-ports $MX_UDP_BASE-$((MX_UDP_BASE + MX_UDP_HOP - 1)) -http-listen :80 -cert $cert -key $key -acme-webroot $ACME_WEBROOT"
+      # HTTPS 端口 TCP=HTTPS、UDP=真 HTTP/3（-h3-listen）；混淆 QUIC
+      # 让出该 UDP 端口，基础端口挪到跳跃段首（-quic-listen 兼作总开关，
+      # 跳跃循环自动跳过与基础重合的端口），实际只监听跳跃段。
+      echo "-listen :$pt -h3-listen :$pt -quic-listen :$MX_UDP_BASE -quic-ports $MX_UDP_BASE-$((MX_UDP_BASE + MX_UDP_HOP - 1)) -http-listen :80 -cert $cert -key $key -acme-webroot $ACME_WEBROOT"
       ;;
     vless)
       pt=$(env_get_from "$VL_ENV_FILE" VLESS_PORT); pt=${pt:-$VL_DEFAULT_PORT}
@@ -1004,7 +1007,7 @@ install_proto() {
   conflict=$(port_conflict "$proto" "$PORT") || die "$conflict"
 
   case "$proto" in
-    mx) echo "证书验证走 HTTP-01，需要 80 端口公网可达（安全组/防火墙放行 80、$PORT 的 TCP 和 UDP，UDP 给 QUIC 用；QUIC 端口跳跃还要放行 UDP 30000-30099，没放行时靠 $PORT/UDP 兜底）。" ;;
+    mx) echo "证书验证走 HTTP-01，需要 80 端口公网可达（安全组/防火墙放行 80、$PORT 的 TCP 和 UDP，UDP 给 HTTP/3 用；混淆 QUIC 端口跳跃还要放行 UDP 30000-30099，没放行时 QUIC 传输不可用，HTTPS/HTTP3 不受影响）。" ;;
     vless) echo "安全组/防火墙放行 TCP $PORT。VLESS 伪装偷自己域名（dest $DEST、SNI $SNI），不用自己的证书、不用放行 80；443 的 HTTPS 伪装站需已放行。" ;;
   esac
 
@@ -1099,7 +1102,7 @@ install_proto() {
   echo "$label 安装完成。"
   print_node "$proto" "  "
   case "$proto" in
-    mx) echo ""; echo "提醒：云防火墙/安全组放行 UDP $PORT（QUIC 基础端口）和 UDP 30000-30099（QUIC 端口跳跃段）；跳跃段没放行时客户端靠基础端口连接，不影响使用。" ;;
+    mx) echo ""; echo "提醒：云防火墙/安全组放行 UDP $PORT（HTTP/3）和 UDP 30000-30099（混淆 QUIC 端口跳跃段）；跳跃段没放行时 QUIC 传输不可用，HTTPS/HTTP3 不受影响。" ;;
   esac
   echo "以后输入 mx 进菜单（旧 px/mxpx 也可）。"
 }
@@ -1131,7 +1134,7 @@ install_all() {
     || die "两协议端口不能相同：HTTPS $port_mx / VLESS Reality $port_vl"
   echo ""
   echo "全部安装（一个一个顺序安装，装完一个再装下一个）：HTTPS :$port_mx / VLESS Reality :$port_vl，域名 $domain"
-  echo "安全组/防火墙放行 TCP $port_mx、$port_vl、80，UDP $port_mx、30000-30099。"
+  echo "安全组/防火墙放行 TCP $port_mx、$port_vl、80，UDP $port_mx（HTTP/3）、30000-30099（QUIC 跳跃）。"
   # 严格串行：共享目录复用依赖/源码/证书申请标记，逐个装、逐个确认服务
   MX_SHARED=$(mktemp -d) || die "创建临时目录失败"
   export MX_SHARED

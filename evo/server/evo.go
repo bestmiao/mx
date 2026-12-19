@@ -65,6 +65,12 @@ type bufferedConn struct {
 func (c *bufferedConn) Read(b []byte) (int, error) { return c.r.Read(b) }
 
 func handleEvo(w http.ResponseWriter, r *http.Request) {
+	// HTTP/3 POST /evo：回 200 后整条 h3 流交给 yamux（流经
+	// h3StreamConn 适配成 net.Conn，见 h3.go）。
+	if stream, ok := h3Stream(w, r); ok {
+		serveYamux(stream)
+		return
+	}
 	hj, ok := w.(http.Hijacker)
 	if !ok {
 		w.WriteHeader(http.StatusInternalServerError)
