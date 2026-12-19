@@ -74,6 +74,18 @@ func (s *Server) handleMuxStream(stream net.Conn, gate *gameGate) {
 		io.Copy(stream, stream)
 		return
 	}
+	if isExitTarget(target) {
+		ip := s.exitIP()
+		if ip == "" {
+			stream.Write([]byte{1})
+			return
+		}
+		if _, err := stream.Write([]byte{0}); err != nil {
+			return
+		}
+		io.WriteString(stream, ip+"\n")
+		return
+	}
 	// Fresh deadline for resolve+dial: the accept deadline
 	// may be mostly spent.
 	stream.SetDeadline(time.Now().Add(15 * time.Second))

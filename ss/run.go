@@ -19,6 +19,7 @@ func Run(args []string) {
 	cert := fs.String("cert", "cert.pem", "TLS certificate")
 	key := fs.String("key", "key.pem", "TLS private key")
 	pskStr := fs.String("psk", os.Getenv("SS_PSK"), "base64 PSK (or SS_PSK env)")
+	exitIP := fs.String("exit-ip", "", "exit IP reported to clients; empty = auto-detect")
 	fs.Parse(args)
 	psk, err := ParsePSK(*pskStr)
 	if err != nil {
@@ -26,7 +27,7 @@ func Run(args []string) {
 	}
 	srv := NewServer(ServerConfig{PSK: psk, TCPAddr: *listen,
 		UDPBasePort: *udp, UDPHopCount: *hop,
-		CertFile: *cert, KeyFile: *key})
+		CertFile: *cert, KeyFile: *key, ExitIP: *exitIP})
 	if err := srv.Start(); err != nil {
 		log.Fatal(err)
 	}

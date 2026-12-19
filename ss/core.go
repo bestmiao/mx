@@ -60,6 +60,17 @@ func isPingTarget(target string) bool { return target == PingTarget }
 
 func isMuxTarget(target string) bool { return target == MuxTarget }
 
+// ExitTarget is a reserved node target: instead of dialing
+// upstream, the server replies with its own exit IP (one line)
+// and closes. Clients use it for the exit-IP display so no
+// external IP-echo service is needed — restricted nodes (e.g.
+// google-only) reject those, but this never leaves the node.
+// Old servers reject the dial; clients fall back to an
+// IP-echo service through the node.
+const ExitTarget = "ss-exit:0"
+
+func isExitTarget(target string) bool { return target == ExitTarget }
+
 // Handshake garbage padding (uniform random length, no fixed
 // size fingerprint): the client pads its request header with
 // 0..clientPadMax random bytes, the server its response with

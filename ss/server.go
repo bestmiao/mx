@@ -46,6 +46,7 @@ type ServerConfig struct {
 	KeyFile      string
 	DecoyName    string // decoy site title
 	AllowPrivate bool   // allow relaying to private/reserved targets (tests)
+	ExitIP       string // exit IP reported via ExitTarget; empty = auto-detect
 }
 
 type Server struct {
@@ -417,6 +418,19 @@ func (s *Server) handleTCP(conn net.Conn) {
 			return
 		}
 		s.serveMux(conn, sr, sw, ip)
+		return
+	}
+	if isExitTarget(target) {
+		// Exit-IP probe: report our own exit IP, no upstream
+		// dial (restricted nodes reject IP-echo services).
+		conn.SetDeadline(time.Time{})
+		sw, err := writeResp()
+		if err != nil {
+			return
+		}
+		if ip := s.exitIP(); ip != "" {
+			io.WriteString(sw, ip+"\n")
+		}
 		return
 	}
 	if isPingTarget(target) {
