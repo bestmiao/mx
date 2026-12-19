@@ -188,7 +188,7 @@ url_encode() {
   printf "%s" "$out"
 }
 
-mx_link() { echo "mxhttps://$(url_encode "$1"):$(url_encode "$2")@$3:$4#$5"; }
+mx_link() { echo "https://$(url_encode "$1"):$(url_encode "$2")@$3:$4#$5"; }
 
 # 呈现节点信息+链接（安装/查看/编辑共用；从 env 文件读）
 print_node() { # 前缀
@@ -208,7 +208,7 @@ print_node() { # 前缀
 ss_link() { # PSK 域名 端口 名称
   local psk
   psk=$(printf %s "$1" | tr '+/' '-_' | tr -d '=')
-  echo "mxss://$psk@$2:$3?udp=$SS_UDP_BASE-$((SS_UDP_BASE + SS_UDP_HOP - 1))#$4"
+  echo "ss://$psk@$2:$3?udp=$SS_UDP_BASE-$((SS_UDP_BASE + SS_UDP_HOP - 1))#$4"
 }
 
 print_ss_node() { # 前缀
