@@ -851,6 +851,11 @@ install_deps() { # 协议（VLESS 不用证书，免装 certbot/openssl）
     fi
   fi
   command -v go >/dev/null || die "Go 安装失败"
+  # 小硬盘省空间：apt 索引和包缓存装完就清（apk 本就 --no-cache）
+  if [ "$PKG" = apt ]; then
+    apt-get clean >/dev/null 2>&1 || true
+    rm -rf /var/lib/apt/lists/* 2>/dev/null || true
+  fi
   [ -n "${MX_SHARED:-}" ] && touch "$MX_SHARED/deps-done" 2>/dev/null || true
 }
 
@@ -875,10 +880,33 @@ fetch_src() {
   fi
 }
 
+# 可用空间（MB）：路径所在文件系统，取不到输出空
+free_mb() {
+  df -Pk "${1:-/}" 2>/dev/null | awk 'NR == 2 { print int($4 / 1024) }'
+}
+
+# 清 Go 缓存：默认位置的旧缓存（以前版本编译留下的，1G 硬盘的大头，
+# 模块+构建缓存能占 300MB+）和本次临时缓存都删，删了能重新下，不影响已装服务
+clean_go_cache() {
+  local d
+  if command -v go >/dev/null 2>&1; then
+    for d in "$(go env GOCACHE 2>/dev/null)" "$(go env GOMODCACHE 2>/dev/null)"; do
+      case "$d" in
+        ""|"/"|"$HOME") ;;
+        *) rm -rf "$d" 2>/dev/null || true ;;
+      esac
+    done
+  fi
+  [ -n "${TMP:-}" ] && rm -rf "$TMP/gocache" "$TMP/gomodcache" "$TMP/gopath" "$TMP/gotmp" 2>/dev/null
+  return 0
+}
+
 # 编译所选核心并安装到目标路径：协议
 # 仓库路径：MX=evo/（./server） ss=ss/（./cmd/ss） VLESS=vless/（./cmd/vless）
+# 小硬盘（1G）全部安装防爆：缓存全放本次临时目录，编译完立刻清，
+# 三协议逐个装、逐个清，峰值只占一个协议的缓存，不累积
 build_core() {
-  local proto=$1 dir pkg out
+  local proto=$1 dir pkg out avail
   case "$proto" in
     mx)    dir=$SRC_ROOT/evo;       pkg=./server;          out=$TMP/mx-node-server ;;
     ss)    dir=$SRC_ROOT/ss;        pkg=./cmd/ss;          out=$TMP/ss-server ;;
@@ -887,10 +915,26 @@ build_core() {
   if [ ! -d "$dir" ]; then
     die "仓库里没有 $(proto_label "$proto") 源码：缺 ${dir#"$SRC_ROOT"/}/ 目录（应放在 bestmiao/mx 仓库根目录下），先把源码推到仓库再装"
   fi
-  (cd "$dir" && CGO_ENABLED=0 GOMAXPROCS=1 GOTOOLCHAIN=auto go build -trimpath -ldflags "-s -w" -o "$out" "$pkg") \
-    || die "编译失败"
+  clean_go_cache
+  avail=$(free_mb "$TMP")
+  if [ -n "$avail" ] && [ "$avail" -lt 200 ]; then
+    die "磁盘空间不足：可用 ${avail}MB，编译约需 200MB+，请清理磁盘后重跑（已装协议不受影响、凭据不变）"
+  fi
+  mkdir -p "$TMP/gocache" "$TMP/gomodcache" "$TMP/gopath" "$TMP/gotmp"
+  if ! (cd "$dir" && CGO_ENABLED=0 GOMAXPROCS=1 GOTOOLCHAIN=auto \
+      GOCACHE="$TMP/gocache" GOMODCACHE="$TMP/gomodcache" \
+      GOPATH="$TMP/gopath" GOTMPDIR="$TMP/gotmp" \
+      go build -trimpath -ldflags "-s -w" -o "$out" "$pkg"); then
+    clean_go_cache
+    die "编译失败（可用空间 $(free_mb "$TMP")MB，小硬盘多为空间不足，清理磁盘后重跑，已装协议凭据不变）"
+  fi
   mkdir -p "$(dirname "$(proto_bin "$proto")")"
-  install -m 755 "$out" "$(proto_bin "$proto")"
+  if ! install -m 755 "$out" "$(proto_bin "$proto")"; then
+    clean_go_cache
+    die "写入 $(proto_label "$proto") 二进制失败（可用空间 $(free_mb /)MB，多为磁盘空间不足，清理后重跑，已装协议凭据不变）"
+  fi
+  rm -f "$out"
+  clean_go_cache
 }
 
 # 从旧 sing-box config.json 里取一个字符串字段：文件 键名（取不到输出空）
