@@ -57,8 +57,8 @@ func startH3(baseTLS *tls.Config) error {
 	// 与 UDP session socket 一致放大收发缓冲：h3 是整站流量入口，
 	// 默认缓冲在突发下丢包会拖慢全部流。
 	if uc, ok := pc.(*net.UDPConn); ok {
-		uc.SetReadBuffer(1 << 20)
-		uc.SetWriteBuffer(1 << 20)
+		uc.SetReadBuffer(4 << 20)
+		uc.SetWriteBuffer(4 << 20)
 	}
 	srv := newH3Server(baseTLS)
 	go func() {

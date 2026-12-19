@@ -1,4 +1,4 @@
-package main
+package httpsserver
 
 // 游戏流量优先（无设置项，界面不变）：小包 UDP 先发，大流量
 // TCP 让路。yamux 的发送队列是 FIFO 且单帧可达整个窗口，
@@ -32,10 +32,10 @@ const (
 )
 
 type gameGate struct {
-	pending atomic.Int32
-	lastUDP atomic.Int64 // unix nano
-	sem     chan struct{}
-	paceMu  sync.Mutex
+	pending  atomic.Int32
+	lastUDP  atomic.Int64 // unix nano
+	sem      chan struct{}
+	paceMu   sync.Mutex
 	nextBulk time.Time
 }
 
@@ -85,22 +85,46 @@ func (g *gameGate) yieldToUDP() {
 	}
 }
 
+// udpActive reports whether game UDP was seen recently enough
+// that bulk traffic must be paced.
+func (g *gameGate) udpActive() bool {
+	if g == nil {
+		return false
+	}
+	last := g.lastUDP.Load()
+	return last != 0 && time.Since(time.Unix(0, last)) <= gameActiveFor
+}
+
 // paceBulk caps aggregate bulk rate while game UDP is active.
 // Fragmenting alone does not stop bufferbloat: bulk still fills
 // kernel/yamux queues ahead of UDP. Pacing leaves headroom so
 // ping stays flat during downloads/uploads.
-func (g *gameGate) paceBulk(n int) {
-    if g == nil { return }
-    last := g.lastUDP.Load()
-    if last == 0 || time.Since(time.Unix(0, last)) > gameActiveFor { return }
-    interval := time.Duration(int64(n) * int64(time.Second) / gameBulkRate)
-    g.paceMu.Lock()
-    now := time.Now()
-    start := g.nextBulk
-    if start.Before(now) { start = now }
-    g.nextBulk = start.Add(interval)
-    g.paceMu.Unlock()
-    if d := time.Until(start); d > 0 { time.Sleep(d) }
+func (g *gameGate) paceBulk(n int) { g.paceBulkFor(n, g) }
+
+// paceBulkFor is paceBulk with the activity check widened to a
+// peer gate: the pacing schedule (aggregate rate cap) lives on
+// g, but UDP activity on either gate triggers pacing. Server
+// side this matters because H3 game UDP arrives on POST /udp
+// (classicGameGate) while bulk downloads ride the POST /evo
+// yamux session (its own per-session gate) on the same QUIC
+// connection; checking only the yamux gate meant pacing never
+// engaged and bulk starved the game flow (Roblox join timeout).
+func (g *gameGate) paceBulkFor(n int, peer *gameGate) {
+	if g == nil || (!g.udpActive() && !peer.udpActive()) {
+		return
+	}
+	interval := time.Duration(int64(n) * int64(time.Second) / gameBulkRate)
+	g.paceMu.Lock()
+	now := time.Now()
+	start := g.nextBulk
+	if start.Before(now) {
+		start = now
+	}
+	g.nextBulk = start.Add(interval)
+	g.paceMu.Unlock()
+	if d := time.Until(start); d > 0 {
+		time.Sleep(d)
+	}
 }
 
 // bulkWriter fragments large writes and bounds in-flight bulk.
@@ -128,11 +152,15 @@ func (b *bulkWriter) Write(p []byte) (int, error) {
 		b.gate.yieldToUDP()
 		b.extra.yieldToUDP()
 		b.gate.sem <- struct{}{}
+		// Pace on the extra (global) gate's schedule when set,
+		// but trigger on UDP activity from either gate: H3
+		// game UDP registers on the classic gate while bulk
+		// rides the per-session yamux gate.
+		sched := b.gate
 		if b.extra != nil {
-			b.extra.paceBulk(len(chunk))
-		} else {
-			b.gate.paceBulk(len(chunk))
+			sched = b.extra
 		}
+		sched.paceBulkFor(len(chunk), b.gate)
 		n, err := gameWriteFull(b.w, chunk)
 		<-b.gate.sem
 		total += n

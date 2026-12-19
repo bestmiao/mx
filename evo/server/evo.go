@@ -169,7 +169,11 @@ func serveTCPStream(stream nodeStream, host string, port uint16, gate *gameGate)
 		closeWrite(target)
 		done <- struct{}{}
 	}()
-	relayCopy(bulkWriterFor(stream, gate, nil), target)
+	// extra=classicGameGate: H3 game UDP comes in on POST /udp
+	// (classic gate) while bulk rides this yamux session; pacing
+	// must trigger on that UDP activity too, not only this
+	// session's type-2 UDP frames.
+	relayCopy(bulkWriterFor(stream, gate, classicGameGate), target)
 	closeWriteStream(stream)
 	waitRelay(done, 30*time.Second)
 }
@@ -196,6 +200,12 @@ func quicServerConfig() *quic.Config {
 		EnableDatagrams: true,
 		MaxIdleTimeout:  5 * time.Minute,
 		KeepAlivePeriod: 15 * time.Second,
+		// Connection window well above one stream's: bulk on
+		// the /evo stream must not eat the whole connection
+		// window and flow-control-block game UDP frames on
+		// the sibling /udp stream (same QUIC connection).
+		InitialStreamReceiveWindow:     256 << 10,
+		InitialConnectionReceiveWindow: 4 << 20,
 	}
 }
 

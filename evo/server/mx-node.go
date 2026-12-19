@@ -815,7 +815,8 @@ var httpNode = &httputil.ReverseProxy{
 //   - 每通道 session 上限 256，session 空闲 120s 清理；
 //   - 通道 300s 无任何帧（含 keepalive）断开，客户端应定期发 keepalive；
 //   - 令牌桶限速（包数+字节，双向分别计）：每通道 5000 包/s、16 MiB/s，
-//     每 session 2000 包/s、8 MiB/s，突发为速率的 1/4（包数 1/5）；
+//     每 session 2000 包/s、8 MiB/s，突发包数为 1 秒量、字节为速率的 1/4
+//     （游戏加入突发常瞬间上千包，旧包数突发 1/5 会把加入回包丢掉）；
 //   - 目标校验与 TCP 一致：私有/保留 IP 拒绝（域名先解析再校验、
 //     发往校验过的 IP，防 rebinding，结果缓存 60s），端口 25 拒绝、53 允许；
 //   - 通道计入单账号并发连接上限（与 CONNECT 共用信号量）。
@@ -841,8 +842,8 @@ var udpListenPacket = func() (net.PacketConn, error) {
 		// 游戏加入突发回包会溢出默认接收缓冲，未被泵读到的包
 		// 直接丢弃，游戏表现为断线。
 		if uc, ok := conn.(*net.UDPConn); ok {
-			uc.SetReadBuffer(1 << 20)
-			uc.SetWriteBuffer(1 << 20)
+			uc.SetReadBuffer(4 << 20)
+			uc.SetWriteBuffer(4 << 20)
 		}
 	}
 	return conn, err
@@ -862,7 +863,7 @@ func newUDPLimiter(pps float64, bytesPS int) *udpLimiter {
 	return &udpLimiter{
 		pktRate:    pps,
 		byteRate:   float64(bytesPS),
-		pktTokens:  pps / 5,
+		pktTokens:  pps,
 		byteTokens: float64(bytesPS) / 4,
 		last:       time.Now(),
 	}
@@ -875,7 +876,7 @@ func (l *udpLimiter) allow(n int) bool {
 	elapsed := now.Sub(l.last).Seconds()
 	l.last = now
 	l.pktTokens += elapsed * l.pktRate
-	if max := l.pktRate / 5; l.pktTokens > max {
+	if max := l.pktRate; l.pktTokens > max {
 		l.pktTokens = max
 	}
 	l.byteTokens += elapsed * l.byteRate
@@ -922,6 +923,13 @@ type udpChannel struct {
 	// 不关通道。
 	sendFrame func(frame []byte) error
 	writeMu   sync.Mutex
+	// outQ decouples pumpReplies from the (possibly blocked)
+	// client write: replies queue here (bounded, drop-oldest)
+	// so one stalled frame write cannot stop the socket pump
+	// and overflow the kernel receive buffer. A single writer
+	// goroutine (frameWriterLoop) drains it in order.
+	outQ      chan []byte
+	outQueued atomic.Int64 // bytes currently in outQ
 	mu        sync.Mutex
 	sessions  map[uint32]*udpSession
 	closed    bool
@@ -991,6 +999,65 @@ func (c *udpChannel) writeFrame(sid uint32, src *net.UDPAddr, payload []byte) {
 	binary.BigEndian.PutUint16(frame[off+2:off+4], uint16(len(payload)))
 	copy(frame[off+4:], payload)
 
+	// Hand off to the writer goroutine; never block the pump
+	// on a stalled client write (see outQ).
+	owned := append([]byte{}, frame...)
+	c.enqueueFrame(owned)
+}
+
+// udpOutQueueFrames/Bytes bound the reply queue. Game replies
+// are stale within a second, so when full the oldest queued
+// frame is dropped for the newest (RakNet retransmits), rather
+// than blocking the socket pump and losing fresh packets in
+// the kernel buffer.
+const (
+	udpOutQueueFrames = 1024
+	udpOutQueueBytes  = 8 << 20
+)
+
+func (c *udpChannel) enqueueFrame(frame []byte) {
+	if len(frame) > udpOutQueueBytes {
+		return
+	}
+	for {
+		if c.outQueued.Load()+int64(len(frame)) <= udpOutQueueBytes {
+			select {
+			case c.outQ <- frame:
+				c.outQueued.Add(int64(len(frame)))
+				return
+			default:
+			}
+		}
+		// Full (frames or bytes): drop the oldest queued frame.
+		select {
+		case old := <-c.outQ:
+			c.outQueued.Add(-int64(len(old)))
+		default:
+			return // raced with the writer draining; drop incoming
+		}
+	}
+}
+
+// frameWriterLoop is the only writer of reply frames to the
+// client, so frames never interleave on the stream.
+func (c *udpChannel) frameWriterLoop() {
+	for {
+		select {
+		case <-c.done:
+			return
+		default:
+		}
+		select {
+		case <-c.done:
+			return
+		case frame := <-c.outQ:
+			c.outQueued.Add(-int64(len(frame)))
+			c.writeQueuedFrame(frame)
+		}
+	}
+}
+
+func (c *udpChannel) writeQueuedFrame(frame []byte) {
 	c.game.udpStart()
 	defer c.game.udpEnd()
 	if c.sendFrame != nil {
@@ -999,13 +1066,16 @@ func (c *udpChannel) writeFrame(sid uint32, src *net.UDPAddr, payload []byte) {
 	}
 	c.writeMu.Lock()
 	c.client.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	_, err := c.client.Write(frame)
+	n, err := c.client.Write(frame)
 	c.client.SetWriteDeadline(time.Time{})
 	c.writeMu.Unlock()
-	if err != nil {
-		// Drop frame only; one slow session must not kill channel.
-		return
+	if err != nil && n > 0 {
+		// Partial frame on the stream: framing is desynced,
+		// keeping the channel would corrupt every later frame.
+		c.close()
 	}
+	// n == 0 error: drop this frame only; one slow session
+	// must not kill the channel.
 }
 
 // session 回包泵：PacketConn → 组帧 → 客户端
@@ -1169,14 +1239,17 @@ func (c *udpChannel) reapLoop() {
 }
 
 func newUDPChannel(client udpFrameConn) *udpChannel {
-	return &udpChannel{
+	ch := &udpChannel{
 		client:   client,
 		sessions: map[uint32]*udpSession{},
 		done:     make(chan struct{}),
+		outQ:     make(chan []byte, udpOutQueueFrames),
 		inLimit:  newUDPLimiter(udpChanPPS, udpChanBytesPS),
 		outLimit: newUDPLimiter(udpChanPPS, udpChanBytesPS),
 		dnsCache: map[string]udpDNSEntry{},
 	}
+	go ch.frameWriterLoop()
+	return ch
 }
 
 func handleUDP(w http.ResponseWriter, r *http.Request) {
@@ -1404,6 +1477,7 @@ func (ch *udpChannel) dispatchFrameTarget(sid uint32, host string, targetIP net.
 		return // 私有/保留 IP、域名解析到私有 IP：丢包
 	}
 	sess.touch()
+	ch.game.noteUDP() // 游戏包到达：大下载让路（回包登记之外再记一笔）
 	sess.conn.WriteTo(payload, &net.UDPAddr{IP: ip, Port: int(port)})
 }
 

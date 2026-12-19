@@ -139,8 +139,8 @@ func (s *Server) Start() error {
 				return err
 			}
 			s.udpConn = append(s.udpConn, conn)
-			conn.SetReadBuffer(1 << 20)
-			conn.SetWriteBuffer(1 << 20)
+			conn.SetReadBuffer(4 << 20)
+			conn.SetWriteBuffer(4 << 20)
 			go s.udpLoop(conn)
 		}
 	}
@@ -934,6 +934,10 @@ func (s *Server) handleUDP(listen udpReplyWriter, clientAddr *net.UDPAddr, wire 
 		if err != nil {
 			return
 		}
+		// Join bursts overflow the default receive buffer before
+		// the reply loop drains it; match the listen sockets.
+		target.SetReadBuffer(4 << 20)
+		target.SetWriteBuffer(4 << 20)
 		newCtr, err := s.newReplyCounter()
 		if err != nil {
 			target.Close()
