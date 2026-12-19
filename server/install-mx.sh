@@ -3,8 +3,7 @@
 # 用法：
 #   无参数运行进编号菜单；安装后输入 mx 进菜单（旧命令 px/mxpx 也可）
 #   菜单 1 安装节点 -> 二级选协议：1 HTTPS / 2 VLESS Reality / 3 全部安装 / 4 返回
-#   查看同样先选协议（1 HTTPS / 2 VLESS Reality / 3 全部查看 / 4 返回）；
-#   编辑 / 卸载先选协议（1 HTTPS / 2 VLESS Reality / 3 返回）；5 开启BBR；6 退出脚本
+#   查看 / 编辑 / 卸载先选协议（1 HTTPS / 2 VLESS Reality / 3 返回）；5 开启BBR；6 退出脚本
 #   bash install-mx.sh --proto mx|vless|all [--domain 域名] [--port 端口]
 #       （all=两协议全部安装，域名问一次、两端口各问一次回车默认）
 #       [--user 账号] [--pass 密码] [--email 邮箱] [--name 节点名]
@@ -1373,8 +1372,8 @@ uninstall_all() {
 }
 
 # 二级选协议：动作名；选完把协议名打到 stdout（菜单走 stderr），返回时输出空
-# 安装/查看：1 HTTPS / 2 VLESS Reality / 3 全部 / 4 返回
-# 编辑/卸载：1 HTTPS / 2 VLESS Reality / 3 返回
+# 安装：1 HTTPS / 2 VLESS Reality / 3 全部安装 / 4 返回
+# 查看/编辑/卸载：1 HTTPS / 2 VLESS Reality / 3 返回
 pick_proto() {
   local choice
   while true; do
@@ -1386,10 +1385,6 @@ pick_proto() {
       echo "3. 全部安装" >&2
       echo "4. 返回" >&2
       printf "请选择 [1-4]: " >&2
-    elif [ "$1" = "查看" ]; then
-      echo "3. 全部查看" >&2
-      echo "4. 返回" >&2
-      printf "请选择 [1-4]: " >&2
     else
       echo "3. 返回" >&2
       printf "请选择 [1-3]: " >&2
@@ -1398,8 +1393,8 @@ pick_proto() {
     case "$choice" in
       1) echo mx; return 0 ;;
       2) echo vless; return 0 ;;
-      3) if [ "$1" = "安装" ] || [ "$1" = "查看" ]; then echo all; else echo ""; fi; return 0 ;;
-      4) if [ "$1" = "安装" ] || [ "$1" = "查看" ]; then echo ""; return 0; fi
+      3) if [ "$1" = "安装" ]; then echo all; else echo ""; fi; return 0 ;;
+      4) if [ "$1" = "安装" ]; then echo ""; return 0; fi
          echo "输入不对，请输入 1-3" >&2 ;;
       *) echo "输入不对" >&2 ;;
     esac
@@ -1431,7 +1426,6 @@ menu() {
          fi ;;
       2) proto=$(pick_proto "查看")
          case "$proto" in
-           all) ( show_all ) || echo "查看失败。" ;;
            "") ;;
            *) ( show_proto "$proto" ) || echo "查看失败。" ;;
          esac ;;
