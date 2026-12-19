@@ -1,5 +1,6 @@
 #!/bin/bash
-# MX 一键安装：HTTPS + SS 两协议（自研 Go 核心，源码编译）
+# MX 一键安装：HTTPS + SS 两协议（自研 Go 核心，优先下载预编译二进制，
+# 下载失败回退源码编译；小内存/小硬盘机不再机上编译）
 # 用法：
 #   无参数运行进编号菜单；安装后输入 mx 进菜单（旧命令 px/mxpx 也可）
 #   主菜单：1 安装节点 / 2 查看节点 / 3 编辑节点 /
@@ -26,7 +27,9 @@
 #   申请，否则 certbot 用 standalone 占 80 申请。
 # 旧版残留：旧协议已移除，不再安装/查看/编辑；安装成功后与全部卸载时
 #   自动清理其旧服务/二进制/配置残留（见 cleanup_legacy_*）。
-# 仓库路径设计（bestmiao/mx 仓库根目录，脚本拉 main 分支 tarball 编译核心）：
+# 仓库路径设计（bestmiao/mx 仓库根目录；核心优先从 Release 下载
+# mx-https/mx-ss-linux-amd64|arm64 并校验 sha256sums.txt，失败才拉
+# main 分支 tarball 源码编译）：
 #   server/install-mx.sh 本脚本
 #   evo/                            HTTPS 核心（go build ./server）
 #   ss/                             SS 核心（go build ./cmd/ss-server）
@@ -64,6 +67,7 @@ LE_DIR=${MX_LE_DIR:-${PX_LE_DIR:-/etc/letsencrypt}}
 RUN_DIR=${MX_RUN_DIR:-/run}
 LOG_DIR=${MX_LOG_DIR:-/var/log}
 REPO_TARBALL=${MX_REPO_TARBALL:-${PX_REPO_TARBALL:-https://codeload.github.com/bestmiao/mx/tar.gz/refs/heads/main}}
+BIN_BASE_URL=${MX_BIN_BASE_URL:-https://github.com/bestmiao/mx/releases/latest/download}
 DEFAULT_USER=miao
 MX_DEFAULT_PORT=443
 MX_UDP_BASE=30000
@@ -644,13 +648,12 @@ install_shortcut() {
 install_deps() {
   detect_os
   if [ "$PKG" = apk ]; then
-    apk add --no-cache curl ca-certificates go certbot openssl >/dev/null \
+    apk add --no-cache curl ca-certificates certbot openssl >/dev/null \
       || die "依赖安装失败（apk）"
   else
-    { apt-get update -qq && apt-get install -y -qq curl ca-certificates golang-go certbot openssl >/dev/null; } \
+    { apt-get update -qq && apt-get install -y -qq curl ca-certificates certbot openssl >/dev/null; } \
       || die "依赖安装失败（apt-get）"
   fi
-  command -v go >/dev/null || die "Go 安装失败"
   # 小硬盘省空间：apt 索引和包缓存装完就清（apk 本就 --no-cache）
   if [ "$PKG" = apt ]; then
     apt-get clean >/dev/null 2>&1 || true
@@ -695,6 +698,55 @@ clean_go_cache() {
   return 0
 }
 
+# 回退源码编译时才装 Go（正常下载二进制不装，省 200MB+ 和编译内存）
+install_go() {
+  command -v go >/dev/null 2>&1 && return 0
+  detect_os
+  if [ "$PKG" = apk ]; then
+    apk add --no-cache go >/dev/null || die "Go 安装失败（apk）"
+  else
+    { apt-get update -qq && apt-get install -y -qq golang-go >/dev/null; } \
+      || die "Go 安装失败（apt-get）"
+    apt-get clean >/dev/null 2>&1 || true
+    rm -rf /var/lib/apt/lists/* 2>/dev/null || true
+  fi
+  command -v go >/dev/null || die "Go 安装失败"
+}
+
+# 下载预编译核心并校验 sha256：标签 目标二进制；成功返回 0，失败返回 1
+# （调用方回退源码编译）。校验文件 sha256sums.txt 两协议共用，只下一次。
+download_core() {
+  local label=$1 bin=$2 arch name want got
+  case "$(uname -m)" in
+    x86_64|amd64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) return 1 ;;
+  esac
+  case "$label" in
+    HTTPS) name=mx-https-linux-$arch ;;
+    SS) name=mx-ss-linux-$arch ;;
+    *) return 1 ;;
+  esac
+  [ -n "$TMP" ] || TMP=$(mktemp -d)
+  if [ ! -f "$TMP/sha256sums.txt" ]; then
+    curl -fsSL --connect-timeout 15 "$BIN_BASE_URL/sha256sums.txt" \
+      -o "$TMP/sha256sums.txt" 2>/dev/null || return 1
+  fi
+  want=$(awk -v n="$name" '$2 == n { print $1 }' "$TMP/sha256sums.txt" | head -1)
+  [ -n "$want" ] || return 1
+  curl -fsSL --connect-timeout 15 "$BIN_BASE_URL/$name" -o "$TMP/$name" 2>/dev/null || return 1
+  if command -v sha256sum >/dev/null 2>&1; then
+    got=$(sha256sum "$TMP/$name" | awk '{ print $1 }')
+  else
+    got=$(openssl dgst -sha256 "$TMP/$name" | awk '{ print $NF }')
+  fi
+  [ "$got" = "$want" ] || return 1
+  mkdir -p "$(dirname "$bin")"
+  install -m 755 "$TMP/$name" "$bin" || return 1
+  rm -f "$TMP/$name"
+  return 0
+}
+
 # 编译核心并安装到目标路径：标签 源码子目录 包路径 目标二进制
 # （HTTPS: evo ./server；SS: ss ./cmd/ss-server）
 # 小硬盘（1G）编译防爆：Go 工具链本身占 200MB+，可用 268MB 时缓存
@@ -705,9 +757,16 @@ clean_go_cache() {
 # 空间不够先停并报数，不装半成品。
 build_core() { # 标签 源码子目录 包路径 目标二进制
   local label=$1 dir pkg bin out avail shm_avail need
-  dir=$SRC_ROOT/$2
   pkg=$3
   bin=$4
+  # 优先下载预编译二进制（校验 sha256），失败回退源码编译
+  if download_core "$label" "$bin"; then
+    return 0
+  fi
+  echo "预编译二进制下载失败，回退源码编译 $label 核心" >&2
+  install_go
+  [ -n "${SRC_ROOT:-}" ] && [ -d "$SRC_ROOT" ] || fetch_src
+  dir=$SRC_ROOT/$2
   if [ ! -d "$dir" ]; then
     die "仓库里没有 $label 源码：缺 $2/ 目录（应放在 bestmiao/mx 仓库根目录下），先把源码推到仓库再装"
   fi
@@ -766,7 +825,7 @@ prepare_install() {
   chmod 700 "$CFG_DIR"
   TMP=$(mktemp -d)
   trap 'rm -rf "$TMP"' EXIT
-  fetch_src
+  SRC_ROOT=""
   PREPARED=1
 }
 
@@ -850,9 +909,9 @@ install_https_node() {
   progress 10 "安装依赖与下载源码"
   prepare_install
   progress 35 "依赖与源码就绪"
-  progress 45 "编译 HTTPS 核心"
+  progress 45 "下载 HTTPS 核心"
   build_core HTTPS evo ./server "$BIN"
-  progress 70 "编译完成，写入配置"
+  progress 70 "核心就绪，写入配置"
 
   # 写 env（凭据：重装沿用旧的，新装现生成）
   pick_cert "$DOMAIN"
@@ -930,9 +989,9 @@ install_ss_node() {
   progress 10 "安装依赖与下载源码"
   prepare_install
   progress 35 "依赖与源码就绪"
-  progress 45 "编译 SS 核心"
+  progress 45 "下载 SS 核心"
   build_core SS ss ./cmd/ss-server "$SS_BIN"
-  progress 70 "编译完成，写入配置"
+  progress 70 "核心就绪，写入配置"
 
   pick_cert "$DOMAIN"
   write_ss_env "$DOMAIN" "$PASS" "$PORT" "$NAME" "$CERT" "$KEY"
