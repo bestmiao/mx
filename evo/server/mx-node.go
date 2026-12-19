@@ -819,7 +819,7 @@ var httpNode = &httputil.ReverseProxy{
 //   - 通道计入单账号并发连接上限（与 CONNECT 共用信号量）。
 var (
 	udpMaxSessions    = 256
-	udpSessionIdle    = 120 * time.Second
+	udpSessionIdle    = 300 * time.Second
 	udpChannelIdle    = 300 * time.Second
 	udpChanPPS        = 5000.0
 	udpChanBytesPS    = 16 << 20
@@ -1001,7 +1001,8 @@ func (c *udpChannel) writeFrame(sid uint32, src *net.UDPAddr, payload []byte) {
 	c.client.SetWriteDeadline(time.Time{})
 	c.writeMu.Unlock()
 	if err != nil {
-		c.close()
+		// Drop frame only; one slow session must not kill channel.
+		return
 	}
 }
 
@@ -1364,8 +1365,18 @@ func (ch *udpChannel) dispatchFrame(sid uint32, host string, port uint16, payloa
 // dispatchFrameTarget 同 dispatchFrame，IP 目标可直接传 targetIP
 // （host 留空），免去字符串往返。
 func (ch *udpChannel) dispatchFrameTarget(sid uint32, host string, targetIP net.IP, port uint16, payload []byte) {
-	if sid == 0 || (host == "" && targetIP == nil) {
-		return // keepalive（或无地址的无效帧）：不回应、不建 session
+	if sid == 0 {
+		// keepalive: touch all sessions so idle game flows keep
+		// their server socket / NAT source port.
+		ch.mu.Lock()
+		for _, sess := range ch.sessions {
+			sess.touch()
+		}
+		ch.mu.Unlock()
+		return
+	}
+	if host == "" && targetIP == nil {
+		return
 	}
 	if port == 0 || port == 25 {
 		return // 端口 0 无效；25 禁（与 TCP 一致）；53 允许

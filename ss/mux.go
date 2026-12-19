@@ -23,9 +23,9 @@ func muxConfig() *yamux.Config {
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
 	cfg.EnableKeepAlive = true
-	cfg.KeepAliveInterval = 30 * time.Second
+	cfg.KeepAliveInterval = 15 * time.Second
 	cfg.ConnectionWriteTimeout = 30 * time.Second
-	cfg.MaxStreamWindowSize = 1 << 20
+	cfg.MaxStreamWindowSize = 256 << 10
 	return cfg
 }
 

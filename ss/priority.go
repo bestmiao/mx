@@ -25,14 +25,18 @@ import (
 const (
 	gameSmallWrite = 1400
 	gameFragment   = 4096
-	gameBulkSlots  = 4
+	gameBulkSlots  = 2
 	gameYieldMax   = 3 * time.Millisecond
+	gameBulkRate   = 4 << 20 // bytes/s cap while UDP active (ping stability)
+	gameActiveFor  = 2 * time.Second
 )
 
 type gameGate struct {
-	pending atomic.Int32
-	lastUDP atomic.Int64 // unix nano
-	sem     chan struct{}
+	pending  atomic.Int32
+	lastUDP  atomic.Int64 // unix nano
+	sem      chan struct{}
+	paceMu   sync.Mutex
+	nextBulk time.Time
 }
 
 func newGameGate() *gameGate { return newGameGateSlots(gameBulkSlots) }
@@ -81,6 +85,32 @@ func (g *gameGate) yieldToUDP() {
 	}
 }
 
+// paceBulk caps aggregate bulk rate while game UDP is active.
+// Fragmenting alone does not stop bufferbloat: bulk still fills
+// kernel/yamux queues ahead of UDP. Pacing leaves headroom so
+// ping stays flat during downloads/uploads.
+func (g *gameGate) paceBulk(n int) {
+	if g == nil {
+		return
+	}
+	last := g.lastUDP.Load()
+	if last == 0 || time.Since(time.Unix(0, last)) > gameActiveFor {
+		return
+	}
+	interval := time.Duration(int64(n) * int64(time.Second) / gameBulkRate)
+	g.paceMu.Lock()
+	now := time.Now()
+	start := g.nextBulk
+	if start.Before(now) {
+		start = now
+	}
+	g.nextBulk = start.Add(interval)
+	g.paceMu.Unlock()
+	if d := time.Until(start); d > 0 {
+		time.Sleep(d)
+	}
+}
+
 // bulkWriter fragments large writes and bounds in-flight bulk.
 type bulkWriter struct {
 	w    io.Writer
@@ -106,6 +136,11 @@ func (b *bulkWriter) Write(p []byte) (int, error) {
 		b.gate.yieldToUDP()
 		b.extra.yieldToUDP()
 		b.gate.sem <- struct{}{}
+		if b.extra != nil {
+			b.extra.paceBulk(len(chunk))
+		} else {
+			b.gate.paceBulk(len(chunk))
+		}
 		n, err := gameWriteFull(b.w, chunk)
 		<-b.gate.sem
 		total += n

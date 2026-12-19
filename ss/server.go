@@ -34,7 +34,7 @@ const (
 	banWindow         = 10 * time.Minute
 	banDuration       = time.Hour
 	failSweepInterval = time.Minute
-	udpIdleTimeout    = 120 * time.Second
+	udpIdleTimeout    = 300 * time.Second
 )
 
 type ServerConfig struct {
@@ -138,6 +138,8 @@ func (s *Server) Start() error {
 				return err
 			}
 			s.udpConn = append(s.udpConn, conn)
+			conn.SetReadBuffer(1 << 20)
+			conn.SetWriteBuffer(1 << 20)
 			go s.udpLoop(conn)
 		}
 	}
@@ -750,6 +752,9 @@ func (s *Server) knockRegister(ip string) {
 			}
 		}
 	}
+	if exp, ok := s.knock[ip]; ok && exp.Sub(now) > udpKnockWindow/2 {
+		return // throttle per-packet refresh
+	}
 	s.knock[ip] = now.Add(udpKnockWindow)
 }
 
@@ -813,8 +818,11 @@ type udpReplyWriter interface {
 }
 
 type udpSession struct {
-	target udpTarget
-	window *ReplayWindow
+	target    udpTarget
+	window    *ReplayWindow
+	sessionID atomic.Uint64 // latest client session ID (rotation-safe)
+	winMu     sync.Mutex
+	windows   map[uint64]*ReplayWindow
 	// lastSeen is the last client packet time (unix nano),
 	// written by concurrent handleUDP goroutines and read
 	// for LRU eviction: atomic, not a plain time.Time.
@@ -886,8 +894,15 @@ func (s *Server) handleUDP(listen udpReplyWriter, clientAddr *net.UDPAddr, wire 
 	if err != nil || pkt.Target == "" {
 		return // silent drop: anti-probing
 	}
-	key := fmt.Sprintf("%d|%s|%s", pkt.SessionID, clientAddr.String(), pkt.Target)
-	replyKey := fmt.Sprintf("%d|%s", pkt.SessionID, clientAddr.String())
+	if pkt.Target == PingTarget {
+		s.knockRegister(clientAddr.IP.String())
+		return
+	}
+	// A valid PSK packet proves the client: refresh the knock
+	// window so a long game never loses UDP if TCP re-knock fails.
+	s.knockRegister(clientAddr.IP.String())
+	key := clientAddr.String() + "|" + pkt.Target // no sessionID: rotation must not change NAT source port
+	replyKey := clientAddr.String()
 	s.mu.Lock()
 	sess := s.udpSess[key]
 	s.mu.Unlock()
@@ -910,7 +925,7 @@ func (s *Server) handleUDP(listen udpReplyWriter, clientAddr *net.UDPAddr, wire 
 			target.Close()
 			return
 		}
-		candidate := &udpSession{target: target, window: &ReplayWindow{},
+		candidate := &udpSession{target: target, window: &ReplayWindow{}, windows: make(map[uint64]*ReplayWindow),
 			targetAddr: pkt.Target, key: key, replyKey: replyKey}
 		candidate.lastSeen.Store(s.nowTime().UnixNano())
 
@@ -943,7 +958,21 @@ func (s *Server) handleUDP(listen udpReplyWriter, clientAddr *net.UDPAddr, wire 
 			go s.udpReplyLoop(listen, clientAddr, pkt.SessionID, sess)
 		}
 	}
-	if err := sess.window.Check(pkt.PacketID); err != nil {
+	sess.sessionID.Store(pkt.SessionID)
+	sess.winMu.Lock()
+	if sess.windows == nil {
+		sess.windows = make(map[uint64]*ReplayWindow)
+	}
+	win := sess.windows[pkt.SessionID]
+	if win == nil {
+		if len(sess.windows) >= 4 {
+			sess.windows = make(map[uint64]*ReplayWindow)
+		}
+		win = &ReplayWindow{}
+		sess.windows[pkt.SessionID] = win
+	}
+	sess.winMu.Unlock()
+	if err := win.Check(pkt.PacketID); err != nil {
 		return // replay: silent drop
 	}
 	sess.lastSeen.Store(s.nowTime().UnixNano())
@@ -988,13 +1017,24 @@ func (s *Server) udpReplyLoop(listen udpReplyWriter, clientAddr *net.UDPAddr, se
 	}()
 	buf := make([]byte, 65535)
 	for {
-		sess.target.SetReadDeadline(time.Now().Add(udpIdleTimeout))
+		// Bidirectional idle: client sending keeps session (and
+		// NAT source port) alive even if target is silent a while.
+		deadline := time.Unix(0, sess.lastSeen.Load()).Add(udpIdleTimeout)
+		if min := time.Now().Add(5 * time.Second); deadline.Before(min) {
+			deadline = min
+		}
+		sess.target.SetReadDeadline(deadline)
 		n, err := sess.target.Read(buf)
 		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() &&
+				time.Since(time.Unix(0, sess.lastSeen.Load())) < udpIdleTimeout {
+				continue
+			}
 			return
 		}
+		sess.lastSeen.Store(s.nowTime().UnixNano())
 		wire, err := SealUDP(s.cfg.PSK, &UDPPacket{
-			SessionID: sessionID, PacketID: sess.replyCtr.next.Add(1),
+			SessionID: sess.sessionID.Load(), PacketID: sess.replyCtr.next.Add(1),
 			Target:  sess.targetAddr, // reply source address
 			Payload: append([]byte{}, buf[:n]...),
 		}, true)

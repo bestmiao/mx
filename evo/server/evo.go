@@ -96,11 +96,11 @@ func yamuxConfig() *yamux.Config {
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
 	cfg.EnableKeepAlive = true
-	cfg.KeepAliveInterval = 30 * time.Second
+	cfg.KeepAliveInterval = 15 * time.Second
 	cfg.ConnectionWriteTimeout = 30 * time.Second
 	// 与客户端一致 1MiB 接收窗口（默认 256KiB 限 client→server
 	// 单流吞吐，尤其高 RTT 时）。
-	cfg.MaxStreamWindowSize = 1 << 20
+	cfg.MaxStreamWindowSize = 256 << 10
 	return cfg
 }
 
@@ -196,7 +196,7 @@ func quicServerConfig() *quic.Config {
 	return &quic.Config{
 		EnableDatagrams: true,
 		MaxIdleTimeout:  5 * time.Minute,
-		KeepAlivePeriod: 30 * time.Second,
+		KeepAlivePeriod: 15 * time.Second,
 	}
 }
 
