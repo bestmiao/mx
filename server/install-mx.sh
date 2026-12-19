@@ -853,43 +853,68 @@ clean_go_cache() {
       esac
     done
   fi
-  [ -n "${TMP:-}" ] && rm -rf "$TMP/gocache" "$TMP/gomodcache" "$TMP/gopath" "$TMP/gotmp" 2>/dev/null
+  [ -n "${TMP:-}" ] && rm -rf "$TMP/gocache" "$TMP/gomodcache" "$TMP/gopath" "$TMP/gotmp" "$TMP/mod" "$TMP/build" 2>/dev/null
+  [ -n "${BUILD_TMP:-}" ] && rm -rf "$BUILD_TMP" 2>/dev/null
+  # 包管理器缓存也是可恢复项，小盘编译前一并清
+  rm -rf /var/cache/apk/* /var/cache/apt/archives/*.deb 2>/dev/null || true
   return 0
 }
 
 # 编译所选核心并安装到目标路径：协议
 # 仓库路径：MX=evo/（./server） VLESS=vless/（./cmd/vless）
-# 小硬盘（1G）全部安装防爆：缓存全放本次临时目录，编译完立刻清，
-# 两协议逐个装、逐个清，峰值只占一个协议的缓存，不累积
+# 小硬盘（1G）编译防爆：Go 工具链本身占 200MB+，可用 268MB 时缓存
+# 全落磁盘必爆、全放 tmpfs 又挤爆小内存机的内存盘（实测峰值 241MB）。
+# 拆开放：构建缓存/临时/产物放 tmpfs（实测约 111MB），模块缓存留磁盘
+# （实测峰值约 130MB，268MB 可用装得下）；tmpfs 不可用才全回退磁盘。
+# 两协议逐个装、逐个清，峰值只占一个协议的缓存，不累积。
 build_core() {
-  local proto=$1 dir pkg out avail
+  local proto=$1 dir pkg out avail shm_avail need
   case "$proto" in
-    mx)    dir=$SRC_ROOT/evo;       pkg=./server;          out=$TMP/mx-node-server ;;
-    vless) dir=$SRC_ROOT/vless;     pkg=./cmd/vless;       out=$TMP/vless-server ;;
+    mx)    dir=$SRC_ROOT/evo;       pkg=./server ;;
+    vless) dir=$SRC_ROOT/vless;     pkg=./cmd/vless ;;
   esac
   if [ ! -d "$dir" ]; then
     die "仓库里没有 $(proto_label "$proto") 源码：缺 ${dir#"$SRC_ROOT"/}/ 目录（应放在 bestmiao/mx 仓库根目录下），先把源码推到仓库再装"
   fi
   clean_go_cache
-  avail=$(free_mb "$TMP")
-  if [ -n "$avail" ] && [ "$avail" -lt 200 ]; then
-    die "磁盘空间不足：可用 ${avail}MB，编译约需 200MB+，请清理磁盘后重跑（已装协议不受影响、凭据不变）"
+  # 选编译目录：/dev/shm 是 tmpfs 且可用 >=130MB 就用内存盘放构建缓存
+  BUILD_TMP=""
+  if [ -d /dev/shm ] && [ -w /dev/shm ]; then
+    shm_avail=$(free_mb /dev/shm)
+    if [ -n "$shm_avail" ] && [ "$shm_avail" -ge 130 ]; then
+      BUILD_TMP=$(mktemp -d /dev/shm/mx-build.XXXXXX 2>/dev/null) || BUILD_TMP=""
+    fi
   fi
-  mkdir -p "$TMP/gocache" "$TMP/gomodcache" "$TMP/gopath" "$TMP/gotmp"
-  if ! (cd "$dir" && CGO_ENABLED=0 GOMAXPROCS=1 GOTOOLCHAIN=auto \
-      GOCACHE="$TMP/gocache" GOMODCACHE="$TMP/gomodcache" \
-      GOPATH="$TMP/gopath" GOTMPDIR="$TMP/gotmp" \
-      go build -trimpath -ldflags "-s -w" -o "$out" "$pkg"); then
+  if [ -n "$BUILD_TMP" ]; then
+    need=160  # 磁盘只放模块缓存（约130MB）+二进制，268MB 可用装得下
+  else
+    BUILD_TMP=$TMP/build
+    mkdir -p "$BUILD_TMP"
+    need=250  # 全回退磁盘编译：构建+模块缓存峰值约 241MB
+  fi
+  avail=$(free_mb /)
+  if [ -n "$avail" ] && [ "$avail" -lt "$need" ]; then
     clean_go_cache
-    die "编译失败（可用空间 $(free_mb "$TMP")MB，小硬盘多为空间不足，清理磁盘后重跑，已装协议凭据不变）"
+    die "磁盘空间不足：可用 ${avail}MB，至少需要 ${need}MB，请清理磁盘后重跑（已装协议不受影响、凭据不变）"
+  fi
+  out=$BUILD_TMP/$(basename "$(proto_bin "$proto")")
+  mkdir -p "$BUILD_TMP/gocache" "$BUILD_TMP/gotmp" "$TMP/mod/gomodcache" "$TMP/mod/gopath"
+  # GOMEMLIMIT/GOGC 限内存：小内存机编译不 OOM、不把 tmpfs 缓存挤爆
+  if ! (cd "$dir" && CGO_ENABLED=0 GOMAXPROCS=1 GOTOOLCHAIN=auto \
+      GOMEMLIMIT=256MiB GOGC=50 GOFLAGS=-p=1 \
+      GOCACHE="$BUILD_TMP/gocache" GOMODCACHE="$TMP/mod/gomodcache" \
+      GOPATH="$TMP/mod/gopath" GOTMPDIR="$BUILD_TMP/gotmp" \
+      go build -trimpath -buildvcs=false -ldflags "-s -w" -o "$out" "$pkg"); then
+    clean_go_cache
+    die "编译失败（磁盘可用 $(free_mb /)MB，清理磁盘后重跑，已装协议凭据不变）"
   fi
   mkdir -p "$(dirname "$(proto_bin "$proto")")"
   if ! install -m 755 "$out" "$(proto_bin "$proto")"; then
     clean_go_cache
     die "写入 $(proto_label "$proto") 二进制失败（可用空间 $(free_mb /)MB，多为磁盘空间不足，清理后重跑，已装协议凭据不变）"
   fi
-  rm -f "$out"
   clean_go_cache
+  BUILD_TMP=""
 }
 
 # 从旧 sing-box config.json 里取一个字符串字段：文件 键名（取不到输出空）
