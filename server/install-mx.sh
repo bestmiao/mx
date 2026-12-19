@@ -70,7 +70,39 @@ SS_UDP_BASE=31000
 SS_UDP_HOP=100
 PKG=""
 
-die() { echo "错误：$*" >&2; exit 1; }
+# ---- 安装进度条：单行刷新不刷屏；全部安装时每协议进度映射到总进度 ----
+# PROG_BASE/PROG_SPAN 由 install_all 导出（子 shell 继承），单装默认 0/100。
+PROG_PCT=""
+progress() { # 本协议百分比 阶段说明
+  local pct=$1 label=$2 total filled bar i
+  total=$(( ${PROG_BASE:-0} + pct * ${PROG_SPAN:-100} / 100 ))
+  [ "$total" -gt 100 ] && total=100
+  PROG_PCT=$total
+  filled=$(( total * 30 / 100 ))
+  bar=""
+  i=0; while [ "$i" -lt 30 ]; do
+    if [ "$i" -lt "$filled" ]; then bar="${bar}#"; else bar="${bar}-"; fi
+    i=$((i + 1))
+  done
+  if [ -t 1 ]; then
+    printf '\r\033[K[%s] %3d%% %s' "$bar" "$total" "$label"
+  else
+    printf '[%s] %3d%% %s\n' "$bar" "$total" "$label"
+  fi
+}
+progress_end() { # 收尾换行（进度条占的单行结束）
+  [ -n "$PROG_PCT" ] && [ -t 1 ] && printf '\n'
+  PROG_PCT=""
+}
+die() {
+  if [ -n "${PROG_PCT:-}" ]; then
+    [ -t 1 ] && printf '\n'
+    echo "安装停在 ${PROG_PCT}%，错误：$*" >&2
+  else
+    echo "错误：$*" >&2
+  fi
+  exit 1
+}
 [ "$(id -u)" = "0" ] || [ -n "${MX_ALLOW_NONROOT:-${PX_ALLOW_NONROOT:-}}" ] || die "请用 root 运行"
 
 detect_os() {
@@ -834,7 +866,6 @@ fetch_src() {
     [ -d "$SRC_ROOT" ] || die "MX_SRC_DIR 不存在：$SRC_ROOT"
     return 0
   fi
-  echo "拉取源码..."
   curl -fsSL "$REPO_TARBALL" -o "$TMP/mx.tar.gz" || die "源码拉取失败，检查网络"
   tar -xzf "$TMP/mx.tar.gz" -C "$TMP" || die "源码解压失败"
   SRC_ROOT=$TMP/mx-main
@@ -856,7 +887,6 @@ build_core() {
   if [ ! -d "$dir" ]; then
     die "仓库里没有 $(proto_label "$proto") 源码：缺 ${dir#"$SRC_ROOT"/}/ 目录（应放在 bestmiao/mx 仓库根目录下），先把源码推到仓库再装"
   fi
-  echo "编译 $(proto_label "$proto") 核心..."
   (cd "$dir" && CGO_ENABLED=0 GOMAXPROCS=1 GOTOOLCHAIN=auto go build -trimpath -ldflags "-s -w" -o "$out" "$pkg") \
     || die "编译失败"
   mkdir -p "$(dirname "$(proto_bin "$proto")")"
@@ -986,14 +1016,20 @@ install_proto() {
     vless) echo "安全组/防火墙放行 TCP $PORT。VLESS 伪装偷自己域名（dest $DEST、SNI $SNI），不用自己的证书、不用放行 80；443 的 HTTPS 伪装站需已放行。" ;;
   esac
 
+  progress 5 "准备安装 $label"
+  progress 10 "安装依赖"
   install_deps "$proto"
+  progress 30 "依赖就绪"
   mkdir -p "$CFG_DIR" "$ACME_WEBROOT/.well-known/acme-challenge"
   chmod 700 "$CFG_DIR"
 
   TMP=$(mktemp -d)
   trap 'rm -rf "$TMP"' EXIT
+  progress 35 "下载源码"
   fetch_src
+  progress 45 "编译 $label 核心"
   build_core "$proto"
+  progress 70 "编译完成，写入配置"
 
   # 写 env（凭据：重装沿用旧的，新装现生成，每协议独立）
   case "$proto" in
@@ -1026,11 +1062,13 @@ install_proto() {
       ;;
   esac
 
+  progress 75 "写入服务"
   cleanup_old_svc "$proto"
   write_service "$proto"
   if [ "$proto" = mx ] && [ -f "$CFG_DIR/config.json" ]; then
     cp -a "$CFG_DIR/config.json" "$CFG_DIR/config.sing-box.json.bak"
   fi
+  progress 85 "启动服务"
   restart_proto "$proto" \
     || echo "警告：服务启动失败，请检查端口是否被占用、服务状态是否正常。"
   sleep 2
@@ -1038,6 +1076,7 @@ install_proto() {
     || echo "警告：服务未在运行，请检查服务状态后重跑本脚本。"
 
   # 证书（HTTPS/SS 共用；VLESS 跳过）。已有 LE 证书只同步不重申请。
+  progress 90 "处理证书"
   if [ "$proto" != vless ]; then
     if [ -f "$LE_DIR/live/$DOMAIN/fullchain.pem" ]; then
       sync_shared "$DOMAIN" "$LE_DIR/live/$DOMAIN/fullchain.pem" \
@@ -1065,11 +1104,15 @@ install_proto() {
     done
   fi
 
+  progress_end
   # HTTPS 端口变了时，自己域名式 VLESS dest 跟着改端口
   [ "$proto" = mx ] && vl_sync_mx_port "$PORT"
+  progress 98 "收尾"
   install_shortcut
   rm -rf "$TMP"
   trap - EXIT
+  progress 100 "$label 安装完成"
+  progress_end
   echo ""
   echo "$label 安装完成。"
   print_node "$proto" "  "
@@ -1114,8 +1157,11 @@ install_all() {
   export MX_SHARED
   for p in mx ss vless; do
     case "$p" in
-      mx) port=$port_mx ;; ss) port=$port_ss ;; vless) port=$port_vl ;;
+      mx) port=$port_mx; PROG_BASE=0; PROG_SPAN=34 ;;
+      ss) port=$port_ss; PROG_BASE=34; PROG_SPAN=33 ;;
+      vless) port=$port_vl; PROG_BASE=67; PROG_SPAN=33 ;;
     esac
+    export PROG_BASE PROG_SPAN
     echo ""
     echo "==== 安装 $(proto_label "$p") ===="
     ( DOMAIN="$domain" PORT="$port" USER_NAME="" PASS="" EMAIL="${EMAIL:-}" \
@@ -1130,7 +1176,11 @@ install_all() {
     fi
   done
   rm -rf "$MX_SHARED"
-  unset MX_SHARED
+  unset MX_SHARED PROG_BASE PROG_SPAN
+  if [ -z "$failed" ]; then
+    PROG_BASE=0 PROG_SPAN=100 progress 100 "全部安装完成"
+    progress_end
+  fi
   echo ""
   if [ -n "$failed" ]; then
     echo "全部安装未全部完成，失败：$failed（看上面错误，改好后重新选全部安装，已装好的凭据不变）。"
