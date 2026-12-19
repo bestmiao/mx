@@ -797,6 +797,11 @@ install_shortcut() {
 
 # ---- 依赖与源码编译 ----
 install_deps() { # 协议（VLESS 不用证书，免装 certbot/openssl）
+  # 全部安装串行复用：依赖只装一次，后续协议直接跳过（小内存机防重复 apt/apk 吃 CPU/内存）
+  if [ -n "${MX_SHARED:-}" ] && [ -f "$MX_SHARED/deps-done" ]; then
+    command -v go >/dev/null || die "Go 安装失败"
+    return 0
+  fi
   detect_os
   if [ "$PKG" = apk ]; then
     if [ "$1" = vless ]; then
@@ -814,10 +819,16 @@ install_deps() { # 协议（VLESS 不用证书，免装 certbot/openssl）
     fi
   fi
   command -v go >/dev/null || die "Go 安装失败"
+  [ -n "${MX_SHARED:-}" ] && touch "$MX_SHARED/deps-done" 2>/dev/null || true
 }
 
 # 拉仓库源码到 $TMP/repo（MX_SRC_DIR 指定本地仓库根目录时直接用，调试/离线用；旧 PX_SRC_DIR 兜底）
 fetch_src() {
+  # 全部安装串行复用：源码只拉一次，三协议共用同一份
+  if [ -n "${MX_SHARED:-}" ] && [ -d "$MX_SHARED/repo" ]; then
+    SRC_ROOT=$MX_SHARED/repo
+    return 0
+  fi
   if [ -n "${MX_SRC_DIR:-${PX_SRC_DIR:-}}" ]; then
     SRC_ROOT=${MX_SRC_DIR:-$PX_SRC_DIR}
     [ -d "$SRC_ROOT" ] || die "MX_SRC_DIR 不存在：$SRC_ROOT"
@@ -828,6 +839,9 @@ fetch_src() {
   tar -xzf "$TMP/mx.tar.gz" -C "$TMP" || die "源码解压失败"
   SRC_ROOT=$TMP/mx-main
   [ -d "$SRC_ROOT" ] || die "源码不完整（没有 mx-main 目录）"
+  if [ -n "${MX_SHARED:-}" ]; then
+    mv "$SRC_ROOT" "$MX_SHARED/repo" && SRC_ROOT=$MX_SHARED/repo
+  fi
 }
 
 # 编译所选核心并安装到目标路径：协议
@@ -843,7 +857,7 @@ build_core() {
     die "仓库里没有 $(proto_label "$proto") 源码：缺 ${dir#"$SRC_ROOT"/}/ 目录（应放在 bestmiao/mx 仓库根目录下），先把源码推到仓库再装"
   fi
   echo "编译 $(proto_label "$proto") 核心..."
-  (cd "$dir" && CGO_ENABLED=0 GOTOOLCHAIN=auto go build -trimpath -ldflags "-s -w" -o "$out" "$pkg") \
+  (cd "$dir" && CGO_ENABLED=0 GOMAXPROCS=1 GOTOOLCHAIN=auto go build -trimpath -ldflags "-s -w" -o "$out" "$pkg") \
     || die "编译失败"
   mkdir -p "$(dirname "$(proto_bin "$proto")")"
   install -m 755 "$out" "$(proto_bin "$proto")"
@@ -1029,7 +1043,10 @@ install_proto() {
       sync_shared "$DOMAIN" "$LE_DIR/live/$DOMAIN/fullchain.pem" \
         "$LE_DIR/live/$DOMAIN/privkey.pem" mx ss
       echo "证书已由 certbot 管理，自动续期，HTTPS 与 SS 共用同一张。"
+    elif [ -n "${MX_SHARED:-}" ] && [ -f "$MX_SHARED/cert-tried" ]; then
+      echo "证书已在本次全部安装中申请过，不重复申请，HTTPS 与 SS 共用同一张。"
     else
+      [ -n "${MX_SHARED:-}" ] && touch "$MX_SHARED/cert-tried" 2>/dev/null || true
       apply_cert "$DOMAIN" "$EMAIL" || true
     fi
     # Alpine 没有 certbot systemd timer，加每日 cron 续期
@@ -1090,8 +1107,11 @@ install_all() {
   [ "$port_mx" != "$port_ss" ] && [ "$port_mx" != "$port_vl" ] && [ "$port_ss" != "$port_vl" ] \
     || die "三协议端口不能相同：HTTPS $port_mx / SS $port_ss / VLESS Reality $port_vl"
   echo ""
-  echo "全部安装：HTTPS :$port_mx / SS :$port_ss / VLESS Reality :$port_vl，域名 $domain"
+  echo "全部安装（一个一个顺序安装，装完一个再装下一个）：HTTPS :$port_mx / SS :$port_ss / VLESS Reality :$port_vl，域名 $domain"
   echo "安全组/防火墙放行 TCP $port_mx、$port_ss、$port_vl、80，UDP $port_mx、30000-30099、31000-31099。"
+  # 严格串行：共享目录复用依赖/源码/证书申请标记，逐个装、逐个确认服务
+  MX_SHARED=$(mktemp -d) || die "创建临时目录失败"
+  export MX_SHARED
   for p in mx ss vless; do
     case "$p" in
       mx) port=$port_mx ;; ss) port=$port_ss ;; vless) port=$port_vl ;;
@@ -1101,7 +1121,16 @@ install_all() {
     ( DOMAIN="$domain" PORT="$port" USER_NAME="" PASS="" EMAIL="${EMAIL:-}" \
         NAME="" DEST="" SNI="" MX_BATCH=1; install_proto "$p" ) \
       || failed="$failed $(proto_label "$p")"
+    # 装完一个确认服务起来，再装下一个
+    if proto_installed "$p"; then
+      local tries=0
+      while [ "$tries" -lt 5 ] && ! proto_active "$p"; do sleep 2; tries=$((tries + 1)); done
+      proto_active "$p" && echo "$(proto_label "$p") 服务已运行，继续下一个。" \
+        || echo "警告：$(proto_label "$p") 服务未确认运行，继续安装下一个，装完请检查。"
+    fi
   done
+  rm -rf "$MX_SHARED"
+  unset MX_SHARED
   echo ""
   if [ -n "$failed" ]; then
     echo "全部安装未全部完成，失败：$failed（看上面错误，改好后重新选全部安装，已装好的凭据不变）。"
