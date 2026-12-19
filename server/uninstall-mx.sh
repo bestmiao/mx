@@ -13,11 +13,13 @@
 #   MTU 配置与 dhcpcd interface_mtu 还原、BBR 配置（内容与脚本写入一致才删）
 set -u
 
-BIN=${MX_BIN:-${PX_BIN:-/usr/local/bin/px-node-server}}
+BIN=${MX_BIN:-/usr/local/bin/mx-core}
+OLD_BIN=${MX_OLD_BIN:-${PX_BIN:-/usr/local/bin/px-node-server}}
 # SS 现行二进制；旧版协议残留二进制（仅清理用）：
-SS_BIN=${MX_SS_BIN:-${PX_SS_BIN:-/usr/local/bin/ss-server}}
+SS_BIN=${MX_SS_BIN:-/usr/local/bin/mx-core}
+OLD_SS_BIN=${MX_OLD_SS_BIN2:-${PX_SS_BIN:-/usr/local/bin/ss-server}}
 VL_BIN=${MX_VL_BIN:-${PX_VL_BIN:-/usr/local/bin/vless-server}}
-OLD_SS_BIN=${MX_OLD_SS_BIN:-/usr/local/bin/ssplus-server}
+SSPLUS_BIN=${MX_OLD_SS_BIN:-/usr/local/bin/ssplus-server}
 OLD_VL_BIN=${MX_OLD_VL_BIN:-/usr/local/bin/vlessplus-server}
 CFG_DIR=${MX_CFG_DIR:-${PX_CFG_DIR:-/usr/local/etc/px-node}}
 ACME_WEBROOT=${MX_ACME_WEBROOT:-${PX_ACME_WEBROOT:-/var/www/acme}}
@@ -83,7 +85,7 @@ done
 command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload >/dev/null 2>&1 || true
 
 # 二进制、配置、命令
-rm -f "$BIN" "$SS_BIN" "$VL_BIN" "$OLD_SS_BIN" "$OLD_VL_BIN"
+rm -f "$BIN" "$SS_BIN" "$VL_BIN" "$OLD_BIN" "$OLD_SS_BIN" "$SSPLUS_BIN" "$OLD_VL_BIN"
 rm -rf "$CFG_DIR"
 rm -f "$SHORTCUT" "$SHORTCUT_ALIAS" "$SHORTCUT_ALIAS_OLD"
 

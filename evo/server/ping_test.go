@@ -1,4 +1,4 @@
-package main
+package httpsserver
 
 import (
 	"encoding/base64"

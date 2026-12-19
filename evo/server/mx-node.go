@@ -20,7 +20,7 @@
 //     不影响 SSH；封禁期间对外回应仍是伪装站，正确认证也不提供代理）；
 //   - 单账号并发上限；拒绝私有/保留 IP 目标；禁 25 端口；
 //   - TLS 1.2+，证书文件变更自动热加载（配合 certbot 续期）。
-package main
+package httpsserver
 
 import (
 	"context"
@@ -45,18 +45,20 @@ import (
 	"time"
 )
 
+var fs = flag.NewFlagSet("mx-core https", flag.ExitOnError)
+
 var (
-	listenAddr     = flag.String("listen", ":8443", "TLS 监听地址")
-	httpListenAddr = flag.String("http-listen", ":80", "明文 HTTP 监听（伪装站 + ACME HTTP-01），空字符串关闭")
-	certFile       = flag.String("cert", "", "证书文件（fullchain）")
-	keyFile        = flag.String("key", "", "私钥文件")
-	acmeWebroot    = flag.String("acme-webroot", "/var/www/acme", "ACME HTTP-01 webroot 目录")
-	maxConcurrent  = flag.Int("max-concurrent", 256, "单账号并发连接上限")
-	banThreshold   = flag.Int("ban-threshold", 10, "封禁前允许的认证失败次数")
-	banWindow      = flag.Duration("ban-window", 10*time.Minute, "认证失败计数窗口")
-	banDuration    = flag.Duration("ban-duration", time.Hour, "封禁时长")
-	allowPrivate   = flag.Bool("allow-private-targets", false, "允许代理到私有 IP（仅本地测试用，生产勿开）")
-	exitIPFlag     = flag.String("exit-ip", "", "出口 IP（/ping 响应头 X-PX-Exit-IP）；空=自动探测公网 IP")
+	listenAddr     = fs.String("listen", ":8443", "TLS 监听地址")
+	httpListenAddr = fs.String("http-listen", ":80", "明文 HTTP 监听（伪装站 + ACME HTTP-01），空字符串关闭")
+	certFile       = fs.String("cert", "", "证书文件（fullchain）")
+	keyFile        = fs.String("key", "", "私钥文件")
+	acmeWebroot    = fs.String("acme-webroot", "/var/www/acme", "ACME HTTP-01 webroot 目录")
+	maxConcurrent  = fs.Int("max-concurrent", 256, "单账号并发连接上限")
+	banThreshold   = fs.Int("ban-threshold", 10, "封禁前允许的认证失败次数")
+	banWindow      = fs.Duration("ban-window", 10*time.Minute, "认证失败计数窗口")
+	banDuration    = fs.Duration("ban-duration", time.Hour, "封禁时长")
+	allowPrivate   = fs.Bool("allow-private-targets", false, "允许代理到私有 IP（仅本地测试用，生产勿开）")
+	exitIPFlag     = fs.String("exit-ip", "", "出口 IP（/ping 响应头 X-PX-Exit-IP）；空=自动探测公网 IP")
 )
 
 var (
@@ -1622,8 +1624,9 @@ func (c *certReloader) getCertificate(*tls.ClientHelloInfo) (*tls.Certificate, e
 	return next.cert, nil
 }
 
-func main() {
-	flag.Parse()
+// Run 是 mx-core https 子命令入口（旧 px-node-server 无子命令同样进这里）。
+func Run(args []string) {
+	fs.Parse(args)
 	nodeUser = os.Getenv("NODE_USER")
 	nodePass = os.Getenv("NODE_PASS")
 	if nodeUser == "" || nodePass == "" {

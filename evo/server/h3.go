@@ -1,4 +1,4 @@
-package main
+package httpsserver
 
 // 真 HTTP/3 服务端（-h3-listen 非空且 evo 开启时启动，空=关）：
 //
@@ -20,7 +20,6 @@ package main
 
 import (
 	"crypto/tls"
-	"flag"
 	"fmt"
 	"log"
 	"net"
@@ -32,7 +31,7 @@ import (
 	"github.com/quic-go/quic-go/http3"
 )
 
-var h3ListenAddr = flag.String("h3-listen", "", "HTTP/3 监听地址（如 :443），空字符串关闭 HTTP/3；仅 evo 开启时生效")
+var h3ListenAddr = fs.String("h3-listen", "", "HTTP/3 监听地址（如 :443），空字符串关闭 HTTP/3；仅 evo 开启时生效")
 
 // newH3Server 构建 HTTP/3 服务端：handler 与 TCP 共用，TLS 在
 // 基础配置上克隆换 ALPN "h3"（ConfigureTLSConfig），QUIC 参数

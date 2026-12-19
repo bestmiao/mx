@@ -1,4 +1,4 @@
-package main
+package httpsserver
 
 // 本地集成测试（沙箱 loopback）：自签证书起 evo 服务端，验证旧
 // CONNECT、/evo yamux 多流、QUIC TCP/datagram、

@@ -28,27 +28,29 @@
 # 旧版残留：旧协议已移除，不再安装/查看/编辑；安装成功后与全部卸载时
 #   自动清理其旧服务/二进制/配置残留（见 cleanup_legacy_*）。
 # 仓库路径设计（bestmiao/mx 仓库根目录；核心优先从 Release 下载
-# mx-https/mx-ss-linux-amd64|arm64 并校验 sha256sums.txt，失败才拉
+# mx-core-linux-amd64|arm64 并校验 sha256sums.txt，失败才拉
 # main 分支 tarball 源码编译）：
 #   server/install-mx.sh 本脚本
-#   evo/                            HTTPS 核心（go build ./server）
-#   ss/                             SS 核心（go build ./cmd/ss-server）
+#   core/                           MX 内核单二进制（子命令 https/ss，服务仍两进程）
+#   evo/ + ss/                      两协议源码（core 合并编译）
 #   源码目录不在仓库里时直接报错并指明缺哪个路径，不装半成品。
 # 特性：伪装网站（Home Media Center）+ 防主动探测 + 防爆破 + MTU 修复，
 #   见 evo/server 与 ss 源码；重装沿用旧账号/密码/PSK，节点不失效；
 #   新装独立生成凭据，不与其他节点共用。
 set -euo pipefail
 
-BIN=${MX_BIN:-${PX_BIN:-/usr/local/bin/px-node-server}}
+BIN=${MX_BIN:-/usr/local/bin/mx-core}
+OLD_BIN=${MX_OLD_BIN:-${PX_BIN:-/usr/local/bin/px-node-server}}
 CFG_DIR=${MX_CFG_DIR:-${PX_CFG_DIR:-/usr/local/etc/px-node}}
 ENV_FILE=$CFG_DIR/node.env
 SVC=px-node
-SS_BIN=${MX_SS_BIN:-${PX_SS_BIN:-/usr/local/bin/ss-server}}
+SS_BIN=${MX_SS_BIN:-/usr/local/bin/mx-core}
+OLD_SS_BIN=${MX_OLD_SS_BIN2:-${PX_SS_BIN:-/usr/local/bin/ss-server}}
 SS_ENV_FILE=$CFG_DIR/ss.env
 SS_SVC=mx-ss
 # 旧版协议已移除：以下仅供清理旧服务残留（cleanup_legacy_*），不再
 # 安装/查看/编辑。含更早旧名时代的服务/二进制名，一并清理；SS 现行
-# 服务 mx-ss / ss-server / ss.env 不在此列，正常安装/卸载。
+# 服务 mx-ss / mx-core / ss.env 不在此列，正常安装/卸载。
 LEGACY_VLESS_BINS="${MX_VL_BIN:-${PX_VL_BIN:-/usr/local/bin/vless-server}} ${MX_OLD_VL_BIN:-/usr/local/bin/vlessplus-server}"
 LEGACY_VLESS_SVCS="mx-vless vlessplus"
 LEGACY_VLESS_ENV=$CFG_DIR/vless.env
@@ -322,7 +324,7 @@ service_args() {
   local pt cert key
   pt=$(env_get NODE_PORT); pt=${pt:-$MX_DEFAULT_PORT}
   cert=$(env_get NODE_CERT); key=$(env_get NODE_KEY)
-  echo "-listen :$pt -h3-listen :$pt -quic-listen :$MX_UDP_BASE -quic-ports $MX_UDP_BASE-$((MX_UDP_BASE + MX_UDP_HOP - 1)) -http-listen :80 -cert $cert -key $key -acme-webroot $ACME_WEBROOT"
+  echo "https -listen :$pt -h3-listen :$pt -quic-listen :$MX_UDP_BASE -quic-ports $MX_UDP_BASE-$((MX_UDP_BASE + MX_UDP_HOP - 1)) -http-listen :80 -cert $cert -key $key -acme-webroot $ACME_WEBROOT"
 }
 
 # SS 启动参数：TCP 主端口 + UDP 跳跃段（敲门门控在服务端内）；PSK 走 env。
@@ -330,7 +332,7 @@ ss_service_args() {
   local pt cert key
   pt=$(ss_env_get SS_PORT); pt=${pt:-$SS_DEFAULT_PORT}
   cert=$(ss_env_get SS_CERT); key=$(ss_env_get SS_KEY)
-  echo "-listen :$pt -udp $SS_UDP_BASE -hop $SS_UDP_HOP -cert $cert -key $key"
+  echo "ss -listen :$pt -udp $SS_UDP_BASE -hop $SS_UDP_HOP -cert $cert -key $key"
 }
 
 write_service_for() { # 服务名 二进制 参数 env文件 描述
@@ -722,11 +724,7 @@ download_core() {
     aarch64|arm64) arch=arm64 ;;
     *) return 1 ;;
   esac
-  case "$label" in
-    HTTPS) name=mx-https-linux-$arch ;;
-    SS) name=mx-ss-linux-$arch ;;
-    *) return 1 ;;
-  esac
+  name=mx-core-linux-$arch
   [ -n "$TMP" ] || TMP=$(mktemp -d)
   if [ ! -f "$TMP/sha256sums.txt" ]; then
     curl -fsSL --connect-timeout 15 "$BIN_BASE_URL/sha256sums.txt" \
@@ -748,7 +746,7 @@ download_core() {
 }
 
 # 编译核心并安装到目标路径：标签 源码子目录 包路径 目标二进制
-# （HTTPS: evo ./server；SS: ss ./cmd/ss-server）
+# （core 合并编译，子命令 https/ss）
 # 小硬盘（1G）编译防爆：Go 工具链本身占 200MB+，可用 268MB 时缓存
 # 全落磁盘必爆、全放 tmpfs 又挤爆小内存机的内存盘（实测峰值 241MB）。
 # 拆开放：构建缓存/临时/产物放 tmpfs（实测约 111MB），模块缓存留磁盘
@@ -909,8 +907,8 @@ install_https_node() {
   progress 10 "安装依赖与下载源码"
   prepare_install
   progress 35 "依赖与源码就绪"
-  progress 45 "下载 HTTPS 核心"
-  build_core HTTPS evo ./server "$BIN"
+  progress 45 "下载 MX 内核"
+  build_core HTTPS core . "$BIN"
   progress 70 "核心就绪，写入配置"
 
   # 写 env（凭据：重装沿用旧的，新装现生成）
@@ -989,8 +987,8 @@ install_ss_node() {
   progress 10 "安装依赖与下载源码"
   prepare_install
   progress 35 "依赖与源码就绪"
-  progress 45 "下载 SS 核心"
-  build_core SS ss ./cmd/ss-server "$SS_BIN"
+  progress 45 "下载 MX 内核"
+  build_core SS core . "$SS_BIN"
   progress 70 "核心就绪，写入配置"
 
   pick_cert "$DOMAIN"
@@ -1193,7 +1191,8 @@ uninstall_https_node() {
   fi
   domain=$(env_get NODE_DOMAIN)
   stop_service
-  rm -f "$BIN" "$ENV_FILE"
+  ss_installed || rm -f "$BIN"
+  rm -f "$OLD_BIN" "$ENV_FILE"
   if [ -n "$domain" ] && ! cert_shared_with "$domain" ss; then
     rm -f "$CFG_DIR/temp.crt" "$CFG_DIR/temp.key"
     if command -v certbot >/dev/null 2>&1; then
@@ -1212,7 +1211,8 @@ uninstall_ss_node() {
   fi
   domain=$(ss_env_get SS_DOMAIN)
   stop_ss_service
-  rm -f "$SS_BIN" "$SS_ENV_FILE"
+  https_installed || rm -f "$SS_BIN"
+  rm -f "$OLD_SS_BIN" "$SS_ENV_FILE"
   if [ -n "$domain" ] && ! cert_shared_with "$domain" https; then
     rm -f "$CFG_DIR/temp.crt" "$CFG_DIR/temp.key"
     if command -v certbot >/dev/null 2>&1; then
@@ -1260,7 +1260,7 @@ uninstall_full() {
   stop_service
   stop_ss_service
   cleanup_legacy_all
-  rm -f "$BIN" "$SS_BIN"
+  rm -f "$BIN" "$SS_BIN" "$OLD_BIN" "$OLD_SS_BIN"
   rm -rf "$CFG_DIR"
   rm -f "$SHORTCUT" "$SHORTCUT_ALIAS" "$SHORTCUT_ALIAS_OLD"
 

@@ -1,4 +1,4 @@
-package main
+package httpsserver
 
 // HTTP/3 集成测试：与 evo_test.go 的 QUIC 测试同理，沙箱 UDP
 // 被 seccomp 拦截，h3 服务端/客户端都跑在内存虚拟 PacketConn

@@ -1,4 +1,4 @@
-package main
+package httpsserver
 
 // evo 新增端点（测试版，默认开，-evo=false 关）：
 //
@@ -20,7 +20,6 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -38,9 +37,9 @@ import (
 )
 
 var (
-	evoEnabled     = flag.Bool("evo", true, "启用 evo 端点（POST /evo yamux + QUIC）")
-	quicListenAddr = flag.String("quic-listen", "", "QUIC 基础监听地址（如 :8443），空字符串关闭 QUIC（含端口跳跃）")
-	quicPorts      = flag.String("quic-ports", "30000-30099", "QUIC 端口跳跃范围（如 30000-30099），空字符串关闭跳跃；仅 -quic-listen 非空时生效")
+	evoEnabled     = fs.Bool("evo", true, "启用 evo 端点（POST /evo yamux + QUIC）")
+	quicListenAddr = fs.String("quic-listen", "", "QUIC 基础监听地址（如 :8443），空字符串关闭 QUIC（含端口跳跃）")
+	quicPorts      = fs.String("quic-ports", "30000-30099", "QUIC 端口跳跃范围（如 30000-30099），空字符串关闭跳跃；仅 -quic-listen 非空时生效")
 )
 
 // serverTLSConfig 构建 TCP 服务端 TLS 配置（QUIC 在其上克隆换 ALPN）。
