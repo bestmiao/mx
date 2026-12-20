@@ -69,10 +69,16 @@ type Server struct {
 	done        chan struct{}
 
 	lastFailSweep time.Time
-	udpSessionCap int
-	now           func() time.Time
-	lookupIP      func(ctx context.Context, host string) ([]net.IP, error)
-	randRead      func([]byte) (int, error)
+	// Unknocked-UDP decrypt budget (guarded by mu): valid-PSK
+	// packets are accepted without a TCP knock (see
+	// handleUDPInternal), so unauthenticated floods must not
+	// turn that into a free AEAD-decrypt CPU sink.
+	unknockWindowStart time.Time
+	unknockCount       int
+	udpSessionCap      int
+	now                func() time.Time
+	lookupIP           func(ctx context.Context, host string) ([]net.IP, error)
+	randRead           func([]byte) (int, error)
 }
 
 func NewServer(cfg ServerConfig) *Server {
@@ -732,17 +738,20 @@ func dialValidatedTCP(ips []net.IP, port int, timeout time.Duration) (net.Conn, 
 // --- UDP knock gate ---
 //
 // UDP is anti-probing gated: a source IP may use the UDP
-// hopping ports only while it holds a knock registration,
+// hopping ports while it holds a knock registration,
 // created by a successful authenticated SS TCP session from
-// that same IP and valid for udpKnockWindow (10 minutes).
+// that same IP (or by a valid-PSK UDP packet itself, for
+// NAT pools where TCP/UDP exit from different IPs) and
+// valid for udpKnockWindow (10 minutes).
 // The TCP session refreshes the window while it stays alive
 // (knockRefresher) and on mux stream activity, so a connected
 // client never loses UDP mid-session; after the last TCP
 // session ends, UDP stays open for the remaining window, then
-// closes. Packets from unregistered IPs are silently dropped
-// before any decryption or reply: a prober scanning the UDP
-// range sees nothing, exactly like a closed port. No new wire
-// format: the knock is the existing TCP authentication itself.
+// closes. Wrong-PSK packets are silently dropped with no
+// reply: a prober scanning the UDP range sees nothing,
+// exactly like a closed port. No new wire format: the knock
+// is the existing TCP authentication itself, and a
+// valid-PSK UDP packet is the same proof.
 
 // normalizeIP canonicalizes an IP string for knock matching:
 // TCP may report an IPv4-mapped IPv6 form (::ffff:a.b.c.d)
@@ -790,6 +799,26 @@ func (s *Server) knockAllowed(ip string) bool {
 		delete(s.knock, ip)
 		return false
 	}
+	return true
+}
+
+// allowUnknockedOpen rate-limits AEAD-open attempts for
+// packets from IPs without a knock registration: a small
+// burst budget per second is plenty for a real client
+// (its first valid packet registers the IP), while a
+// prober flood mostly gets dropped before decryption.
+func (s *Server) allowUnknockedOpen() bool {
+	now := s.nowTime()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if now.Sub(s.unknockWindowStart) >= time.Second {
+		s.unknockWindowStart = now
+		s.unknockCount = 0
+	}
+	if s.unknockCount >= 256 {
+		return false
+	}
+	s.unknockCount++
 	return true
 }
 
@@ -910,25 +939,31 @@ func (sess *udpSession) endpoint() (udpReplyWriter, *net.UDPAddr) {
 	return sess.listen, sess.clientAddr
 }
 
-// replySourceOK checks a reply's source: same port as the
-// target, exact IP for IP-literal targets, and never a
-// blocked/private IP for domain targets (a farm may answer
-// from another of its public IPs). dst==nil (tests) accepts.
+// replySourceOK checks a reply's source. A farm peer IP on
+// the target port and the target host on a redirected port
+// are both accepted, matching the HTTPS UDP path: dropping
+// them made SS games join-fail while HTTPS worked (the
+// game dials an IP literal, the farm answers from a peer).
+// Private/blocked sources and unrelated IP+port pairs are
+// rejected. dst==nil (tests) accepts.
 func (sess *udpSession) replySourceOK(src net.Addr) bool {
 	if sess.dst == nil {
 		return true
 	}
 	ua, ok := src.(*net.UDPAddr)
-	if !ok || ua.Port != sess.dst.Port {
+	if !ok {
 		return false
-	}
-	if sess.literalIP != nil {
-		return ua.IP.Equal(sess.literalIP)
 	}
 	if !sess.allowPrivate && isBlockedIP(ua.IP) {
 		return false
 	}
-	return true
+	if ua.Port == sess.dst.Port {
+		return true
+	}
+	if sess.literalIP != nil && ua.IP.Equal(sess.literalIP) {
+		return true
+	}
+	return ua.IP.Equal(sess.dst.IP)
 }
 
 // enqueueReply queues one reply payload without blocking;
@@ -1062,19 +1097,39 @@ func (s *Server) bindUDPLocked(sess *udpSession, listen udpReplyWriter, clientAd
 // window not consumed) when no session exists yet, so the
 // caller can offload creation; otherwise it returns true.
 func (s *Server) handleUDPInternal(listen udpReplyWriter, clientAddr *net.UDPAddr, wire []byte, create bool) bool {
-	// Knock gate first, before any decryption: unregistered
-	// source IPs get silence, indistinguishable from a closed
-	// port. Registered IPs with a wrong PSK / malformed packet
-	// also get silence (OpenUDP failure below).
-	if !s.knockAllowed(clientAddr.IP.String()) {
+	// Anti-probing gate: a packet is only ever answered if
+	// it proves the PSK — either its source IP knocked over
+	// TCP recently, or the packet itself opens under the PSK
+	// (valid AEAD + timestamp). The second path matters when
+	// TCP and UDP exit a carrier NAT pool from different
+	// public IPs: the knock then registers an IP the UDP
+	// never comes from, and a knock-only gate silently drops
+	// every game packet while HTTPS (UDP inside TCP) works.
+	// Wrong-PSK / malformed packets get silence either way,
+	// indistinguishable from a closed port; unknocked
+	// decrypt attempts are rate-limited (allowUnknockedOpen)
+	// so probing floods cannot burn AEAD CPU unbounded.
+	if !s.knockAllowed(clientAddr.IP.String()) && !s.allowUnknockedOpen() {
 		return true
 	}
 	pkt, err := OpenUDP(s.cfg.PSK, wire, false)
 	if err != nil || pkt.Target == "" {
 		return true // silent drop: anti-probing
 	}
+	if s.banned(clientAddr.IP.String()) {
+		return true
+	}
 	if pkt.Target == PingTarget {
 		s.knockRegister(clientAddr.IP.String())
+		// Pong: lets the client verify this hop port/path
+		// actually answers before committing the game
+		// channel to it. Only a valid-PSK packet gets one.
+		if pong, err := SealUDP(s.cfg.PSK, &UDPPacket{
+			SessionID: pkt.SessionID, PacketID: pkt.PacketID,
+			Target: PingTarget, Payload: pkt.Payload,
+		}, true); err == nil {
+			listen.WriteToUDP(pong, clientAddr)
+		}
 		return true
 	}
 	// A valid PSK packet proves the client: refresh the knock

@@ -175,8 +175,10 @@ func (f *fakeReply) WriteToUDP(b []byte, _ *net.UDPAddr) (int, error) {
 	return len(b), nil
 }
 
-// UDP gate: unregistered IP and wrong PSK are silently dropped
-// (no session, no reply); after knock, a valid packet relays.
+// UDP gate: wrong PSK is silently dropped (no session, no
+// reply); a valid-PSK packet relays and registers its IP
+// even without a TCP knock (NAT-pool IP mismatch), and a
+// knocked IP with a valid packet relays as before.
 func TestUDPKnockGate(t *testing.T) {
 	psk := testPSK(t)
 	srv, _ := startServer(t, psk)
@@ -213,14 +215,14 @@ func TestUDPKnockGate(t *testing.T) {
 		return len(srv.udpSess)
 	}
 
-	send(psk, 1) // valid packet, but no knock yet
-	if sessions() != 0 || len(reply.sent) != 0 {
-		t.Fatalf("unregistered UDP not dropped: sessions=%d replies=%d", sessions(), len(reply.sent))
-	}
-	srv.knockRegister("127.0.0.1")
-	send(testPSK(t), 2) // knocked IP, wrong PSK
+	send(testPSK(t), 1) // wrong PSK, no knock: silence
 	if sessions() != 0 || len(reply.sent) != 0 {
 		t.Fatalf("wrong-PSK UDP not dropped: sessions=%d replies=%d", sessions(), len(reply.sent))
+	}
+	send(psk, 2) // valid PSK, no knock: relays + registers
+	if sessions() != 1 || !srv.knockAllowed("127.0.0.1") {
+		t.Fatalf("valid-PSK unknocked UDP: sessions=%d knock=%v, want relay+register",
+			sessions(), srv.knockAllowed("127.0.0.1"))
 	}
 	send(psk, 3) // knocked + valid: relays, echo reply comes back
 	deadline := time.Now().Add(3 * time.Second)

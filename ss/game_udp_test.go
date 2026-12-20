@@ -163,7 +163,7 @@ func TestUDPReplyQueueDropsOldest(t *testing.T) {
 // Reply source check: domain targets accept farm replies
 // from another public IP on the same port (connected
 // socket dropped them); private IPs and wrong ports are
-// rejected; IP-literal targets require the exact IP.
+// rejected; IP-literal targets accept farm/redirected replies.
 func TestUDPReplySourceOK(t *testing.T) {
 	domain := &udpSession{dst: &net.UDPAddr{IP: net.ParseIP("93.184.216.34"), Port: 49152}}
 	for _, tc := range []struct {
@@ -181,12 +181,95 @@ func TestUDPReplySourceOK(t *testing.T) {
 			t.Fatalf("domain replySourceOK(%s) = %v, want %v", tc.src, got, tc.want)
 		}
 	}
+	// IP-literal target (what a game dials): farm peer IP on
+	// the same port and same IP on a redirected port are
+	// accepted (HTTPS parity); unrelated/private rejected.
 	literal := &udpSession{
 		dst:       &net.UDPAddr{IP: net.ParseIP("93.184.216.34"), Port: 49152},
 		literalIP: net.ParseIP("93.184.216.34"),
 	}
-	other, _ := net.ResolveUDPAddr("udp", "8.8.8.8:49152")
-	if literal.replySourceOK(other) {
-		t.Fatal("literal target accepted reply from another IP")
+	for _, tc := range []struct {
+		src  string
+		want bool
+	}{
+		{"93.184.216.34:49152", true},
+		{"8.8.8.8:49152", true},
+		{"93.184.216.34:1234", true},
+		{"8.8.8.8:1234", false},
+		{"192.168.1.1:49152", false},
+	} {
+		addr, _ := net.ResolveUDPAddr("udp", tc.src)
+		if got := literal.replySourceOK(addr); got != tc.want {
+			t.Fatalf("literal replySourceOK(%s) = %v, want %v", tc.src, got, tc.want)
+		}
+	}
+}
+
+// Knock IP mismatch: a valid-PSK UDP packet relays and
+// registers its IP even without a TCP knock (TCP/UDP may
+// exit a NAT pool from different IPs); wrong PSK = silence.
+func TestUnknockedValidPSKPacketAcceptedAndRegisters(t *testing.T) {
+	psk := testPSK(t)
+	srv := NewServer(ServerConfig{PSK: psk, AllowPrivate: true})
+	defer closeGameUDPSessions(srv)
+	w := &recordingReplyWriter{}
+	addr := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 41021}
+	echo := echoGameUDP(t)
+	if srv.knockAllowed(addr.IP.String()) {
+		t.Fatal("knock present before any packet")
+	}
+	wire, err := SealUDP(psk, &UDPPacket{SessionID: 21, PacketID: 1,
+		Target: echo, Payload: []byte("x")}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.handleUDP(w, addr, wire)
+	srv.mu.Lock()
+	n := len(srv.udpSess)
+	srv.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("sessions = %d, want 1 (valid PSK must relay without TCP knock)", n)
+	}
+	if !srv.knockAllowed(addr.IP.String()) {
+		t.Fatal("IP not registered after valid PSK packet")
+	}
+	// Wrong PSK from a fresh IP: silence, no session.
+	w2 := &recordingReplyWriter{}
+	addr2 := &net.UDPAddr{IP: net.ParseIP("203.0.113.9"), Port: 41022}
+	bad, err := SealUDP(testPSK(t), &UDPPacket{SessionID: 22, PacketID: 1,
+		Target: echo, Payload: []byte("x")}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.handleUDP(w2, addr2, bad)
+	if got := w2.snapshot(); len(got) != 0 {
+		t.Fatalf("wrong PSK got %d replies, want silence", len(got))
+	}
+	if srv.knockAllowed(addr2.IP.String()) {
+		t.Fatal("wrong PSK registered the IP")
+	}
+}
+
+// UDP ping echoes a pong (valid PSK only) for client
+// hop-port probing.
+func TestUDPPingPongEcho(t *testing.T) {
+	psk := testPSK(t)
+	srv := NewServer(ServerConfig{PSK: psk, AllowPrivate: true})
+	defer closeGameUDPSessions(srv)
+	w := &recordingReplyWriter{}
+	addr := &net.UDPAddr{IP: net.ParseIP("203.0.113.10"), Port: 41023}
+	wire, err := SealUDP(psk, &UDPPacket{SessionID: 23, PacketID: 7,
+		Target: PingTarget, Payload: []byte{9}}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.handleUDP(w, addr, wire)
+	got := w.snapshot()
+	if len(got) != 1 {
+		t.Fatalf("pong replies = %d, want 1", len(got))
+	}
+	pkt, err := OpenUDP(psk, got[0].wire, true)
+	if err != nil || pkt.Target != PingTarget || pkt.SessionID != 23 {
+		t.Fatalf("bad pong: %+v err=%v", pkt, err)
 	}
 }
