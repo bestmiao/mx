@@ -940,7 +940,6 @@ install_https_node() {
   print_node "  "
   echo ""
   echo "提醒：云防火墙/安全组放行 UDP $PORT（HTTP/3）和 UDP 30000-30099（混淆 QUIC 端口跳跃段）；跳跃段没放行时 QUIC 传输不可用，HTTPS/HTTP3 不受影响。"
-  [ "$ALL_MODE" = 1 ] || echo "以后输入 mx 进菜单（旧 px/mxpx 也可）。"
 }
 
 # 安装 SS 节点：字段读全局 DOMAIN/PORT/PASS(PSK)/EMAIL/NAME
@@ -1016,7 +1015,6 @@ install_ss_node() {
   print_ss_node "  "
   echo ""
   echo "提醒：云防火墙/安全组放行 SS 的 TCP $PORT 和 UDP $SS_UDP_BASE-$((SS_UDP_BASE + SS_UDP_HOP - 1))（UDP 跳跃段，只回应能证明 PSK 的包）。"
-  [ "$ALL_MODE" = 1 ] || echo "以后输入 mx 进菜单（旧 px/mxpx 也可）。"
 }
 
 # 全部安装：HTTPS 与 SS 串行装（一个装完确认服务再装下一个），
@@ -1042,7 +1040,6 @@ install_all() {
   fi
   echo ""
   echo "全部安装完成（HTTPS + SS）。"
-  echo "以后输入 mx 进菜单（旧 px/mxpx 也可）。"
 }
 
 # ---- 查看 / 编辑 ----
