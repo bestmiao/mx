@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -58,12 +60,13 @@ type Server struct {
 	fails  map[string]*failRecord
 	// knock maps a normalized source IP to its UDP window
 	// expiry, registered by authenticated TCP sessions.
-	knock    map[string]time.Time
-	udpSess  map[string]*udpSession
-	udpReply map[string]*udpReplyCounter
-	tcpLn    []net.Listener
-	udpConn  []*net.UDPConn
-	done     chan struct{}
+	knock       map[string]time.Time
+	udpSess     map[string]*udpSession
+	udpSessByID map[string]*udpSession // sessionID|target index (roaming)
+	udpReply    map[string]*udpReplyCounter
+	tcpLn       []net.Listener
+	udpConn     []*net.UDPConn
+	done        chan struct{}
 
 	lastFailSweep time.Time
 	udpSessionCap int
@@ -77,11 +80,12 @@ func NewServer(cfg ServerConfig) *Server {
 		cfg.DecoyName = "Home Media Center"
 	}
 	return &Server{cfg: cfg, replay: NewReplayCache(),
-		fails:    make(map[string]*failRecord),
-		knock:    make(map[string]time.Time),
-		udpSess:  make(map[string]*udpSession),
-		udpReply: make(map[string]*udpReplyCounter),
-		done:     make(chan struct{}), udpSessionCap: maxUDPSessions,
+		fails:       make(map[string]*failRecord),
+		knock:       make(map[string]time.Time),
+		udpSess:     make(map[string]*udpSession),
+		udpSessByID: make(map[string]*udpSession),
+		udpReply:    make(map[string]*udpReplyCounter),
+		done:        make(chan struct{}), udpSessionCap: maxUDPSessions,
 		now: time.Now, randRead: rand.Read,
 		lookupIP: func(ctx context.Context, host string) ([]net.IP, error) {
 			return net.DefaultResolver.LookupIP(ctx, "ip", host)
@@ -815,12 +819,18 @@ func (s *Server) knockRefresher(ip string) (stop func()) {
 
 // --- UDP ---
 
-// udpTarget is the connected socket to a session's target
+// udpTarget is the unconnected socket to a session's target
 // (*net.UDPConn in production; an interface so tests can
 // drive the reply loop without a real UDP data plane).
+// Unconnected, like the HTTPS side: a connected socket only
+// accepts replies from the first resolved IP:port, so a
+// target farm answering from another of its IPs (or a
+// rewritten source) had every reply silently dropped by
+// the kernel. Replies are source-checked in the pump
+// instead (replySourceOK).
 type udpTarget interface {
-	Read([]byte) (int, error)
-	Write([]byte) (int, error)
+	ReadFrom([]byte) (int, net.Addr, error)
+	WriteTo([]byte, net.Addr) (int, error)
 	Close() error
 	SetReadDeadline(time.Time) error
 }
@@ -830,6 +840,13 @@ type udpTarget interface {
 type udpReplyWriter interface {
 	WriteToUDP([]byte, *net.UDPAddr) (int, error)
 }
+
+// udpReplyQueueCap bounds queued replies per session. When
+// full the oldest queued reply drops for the newest (stale
+// game packets are worse than drops), mirroring the HTTPS
+// channel's bounded outQ: the pump must never stall on a
+// client write and overflow the target socket's buffer.
+const udpReplyQueueCap = 512
 
 type udpSession struct {
 	target    udpTarget
@@ -845,9 +862,94 @@ type udpSession struct {
 	// the source address in reply packets so a client sharing
 	// one session between flows can route replies by source.
 	targetAddr string
-	key        string
-	replyKey   string
-	replyCtr   *udpReplyCounter
+	// key/idKey are the two session indexes (guarded by
+	// Server.mu): key = clientAddr|target (rotation keeps
+	// the upstream socket/NAT port), idKey =
+	// sessionID|target (NAT rebinding / hop-port change
+	// keeps it too — the reply endpoint follows the latest
+	// authenticated packet instead of staying pinned to
+	// the first packet's address and listen socket, which
+	// a connected client socket then drops as foreign).
+	key      string
+	idKey    string
+	replyKey string
+	replyCtr *udpReplyCounter
+	// dst is the validated target address packets are sent
+	// to; literalIP is set when the client targeted an IP
+	// literal (replies must come from exactly it), nil for
+	// domain targets (any non-blocked IP on dst's port).
+	dst          *net.UDPAddr
+	literalIP    net.IP
+	allowPrivate bool
+	// mu guards the current reply endpoint.
+	mu         sync.Mutex
+	listen     udpReplyWriter
+	clientAddr *net.UDPAddr
+	outQ       chan []byte
+	done       chan struct{}
+	closeOnce  sync.Once
+}
+
+// close ends the session: reply writer stops, target
+// socket closes (which ends the pump and its cleanup).
+func (sess *udpSession) close() {
+	sess.closeOnce.Do(func() {
+		if sess.done != nil {
+			close(sess.done)
+		}
+		if sess.target != nil {
+			sess.target.Close()
+		}
+	})
+}
+
+// endpoint snapshots the current reply endpoint.
+func (sess *udpSession) endpoint() (udpReplyWriter, *net.UDPAddr) {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.listen, sess.clientAddr
+}
+
+// replySourceOK checks a reply's source: same port as the
+// target, exact IP for IP-literal targets, and never a
+// blocked/private IP for domain targets (a farm may answer
+// from another of its public IPs). dst==nil (tests) accepts.
+func (sess *udpSession) replySourceOK(src net.Addr) bool {
+	if sess.dst == nil {
+		return true
+	}
+	ua, ok := src.(*net.UDPAddr)
+	if !ok || ua.Port != sess.dst.Port {
+		return false
+	}
+	if sess.literalIP != nil {
+		return ua.IP.Equal(sess.literalIP)
+	}
+	if !sess.allowPrivate && isBlockedIP(ua.IP) {
+		return false
+	}
+	return true
+}
+
+// enqueueReply queues one reply payload without blocking;
+// when full the oldest queued reply is dropped.
+func (sess *udpSession) enqueueReply(payload []byte) {
+	for {
+		select {
+		case <-sess.done:
+			return
+		case sess.outQ <- payload:
+			return
+		default:
+		}
+		select {
+		case <-sess.done:
+			return
+		case <-sess.outQ: // drop oldest
+		default:
+			return // raced with writer draining; drop incoming
+		}
+	}
 }
 
 // udpReplyCounter is the reply packet-ID counter shared by
@@ -858,9 +960,14 @@ type udpSession struct {
 // across targets and across session re-creation after idle
 // expiry. One shared counter fixes the cross-target reuse;
 // the random epoch start (newReplyCounter) fixes re-creation.
+// keys are every registry key (by client address and by
+// session ID, across roaming/rotation) pointing at this
+// counter, so cleanup can remove them all; guarded by
+// Server.mu like refs.
 type udpReplyCounter struct {
 	next atomic.Uint64
 	refs int // guarded by Server.mu
+	keys map[string]bool
 }
 
 // newReplyCounter starts a reply counter at
@@ -878,7 +985,7 @@ func (s *Server) newReplyCounter() (*udpReplyCounter, error) {
 		}
 		return nil, err
 	}
-	ctr := &udpReplyCounter{}
+	ctr := &udpReplyCounter{keys: make(map[string]bool)}
 	ctr.next.Store(uint64(s.nowTime().Unix())<<32 |
 		uint64(binary.BigEndian.Uint32(b[:])))
 	return ctr, nil
@@ -892,47 +999,126 @@ func (s *Server) udpLoop(conn *net.UDPConn) {
 			return
 		}
 		wire := append([]byte{}, buf[:n]...)
-		go s.handleUDP(conn, clientAddr, wire)
+		// Established sessions are handled inline, in wire
+		// order: a goroutine per packet reordered game
+		// datagrams under burst. Only session creation
+		// (DNS/dial can take seconds) is offloaded, so it
+		// cannot stall this hop port's other packets.
+		if !s.handleUDPInternal(conn, clientAddr, wire, false) {
+			go s.handleUDP(conn, clientAddr, wire)
+		}
 	}
 }
 
 func (s *Server) handleUDP(listen udpReplyWriter, clientAddr *net.UDPAddr, wire []byte) {
+	s.handleUDPInternal(listen, clientAddr, wire, true)
+}
+
+// bindUDPLocked points both session indexes and the reply
+// endpoint at the latest authenticated packet, and registers
+// the reply-counter keys for this address/session ID.
+// Caller holds s.mu.
+func (s *Server) bindUDPLocked(sess *udpSession, listen udpReplyWriter, clientAddr *net.UDPAddr, sessionID uint64, addrKey, idKey string) {
+	if s.udpSess == nil {
+		s.udpSess = make(map[string]*udpSession)
+	}
+	if s.udpSessByID == nil {
+		s.udpSessByID = make(map[string]*udpSession)
+	}
+	if s.udpReply == nil {
+		s.udpReply = make(map[string]*udpReplyCounter)
+	}
+	if sess.key != addrKey && s.udpSess[sess.key] == sess {
+		delete(s.udpSess, sess.key)
+	}
+	sess.key = addrKey
+	s.udpSess[addrKey] = sess
+	if idKey != "" {
+		if sess.idKey != idKey && s.udpSessByID[sess.idKey] == sess {
+			delete(s.udpSessByID, sess.idKey)
+		}
+		sess.idKey = idKey
+		s.udpSessByID[idKey] = sess
+	}
+	sess.sessionID.Store(sessionID)
+	sess.mu.Lock()
+	sess.listen = listen
+	sess.clientAddr = clientAddr
+	sess.mu.Unlock()
+	if ctr := sess.replyCtr; ctr != nil {
+		if ctr.keys == nil {
+			ctr.keys = make(map[string]bool)
+		}
+		for _, k := range []string{"a:" + clientAddr.String(), "i:" + strconv.FormatUint(sessionID, 10)} {
+			s.udpReply[k] = ctr
+			ctr.keys[k] = true
+		}
+		sess.replyKey = "a:" + clientAddr.String()
+	}
+}
+
+// handleUDPInternal processes one client packet. With
+// create=false it returns false (packet untouched, replay
+// window not consumed) when no session exists yet, so the
+// caller can offload creation; otherwise it returns true.
+func (s *Server) handleUDPInternal(listen udpReplyWriter, clientAddr *net.UDPAddr, wire []byte, create bool) bool {
 	// Knock gate first, before any decryption: unregistered
 	// source IPs get silence, indistinguishable from a closed
 	// port. Registered IPs with a wrong PSK / malformed packet
 	// also get silence (OpenUDP failure below).
 	if !s.knockAllowed(clientAddr.IP.String()) {
-		return
+		return true
 	}
 	pkt, err := OpenUDP(s.cfg.PSK, wire, false)
 	if err != nil || pkt.Target == "" {
-		return // silent drop: anti-probing
+		return true // silent drop: anti-probing
 	}
 	if pkt.Target == PingTarget {
 		s.knockRegister(clientAddr.IP.String())
-		return
+		return true
 	}
 	// A valid PSK packet proves the client: refresh the knock
 	// window so a long game never loses UDP if TCP re-knock fails.
 	s.knockRegister(clientAddr.IP.String())
-	key := clientAddr.String() + "|" + pkt.Target // no sessionID: rotation must not change NAT source port
-	replyKey := clientAddr.String()
+	addrKey := clientAddr.String() + "|" + pkt.Target
+	idKey := ""
+	if pkt.SessionID != 0 {
+		idKey = strconv.FormatUint(pkt.SessionID, 10) + "|" + pkt.Target
+	}
 	s.mu.Lock()
-	sess := s.udpSess[key]
+	// Session ID first (identity: roaming keeps the upstream
+	// socket), then client address (rotation keeps it).
+	sess := s.udpSessByID[idKey]
+	if sess == nil {
+		sess = s.udpSess[addrKey]
+	}
+	if sess != nil {
+		s.bindUDPLocked(sess, listen, clientAddr, pkt.SessionID, addrKey, idKey)
+	}
 	s.mu.Unlock()
 	if sess == nil {
+		if !create {
+			return false
+		}
 		// Resolve/validate/dial WITHOUT s.mu: DNS can take
 		// seconds and must not stall every other session,
 		// auth check and ban lookup behind the global lock.
-		// Dial the validated IP, never re-resolve the name.
+		// Send to the validated IP, never re-resolve the name.
 		ips, port, err := s.checkTarget(pkt.Target)
 		if err != nil {
-			return
+			return true
 		}
-		target, err := net.DialUDP("udp", nil,
-			&net.UDPAddr{IP: ips[0], Port: port})
+		dst := &net.UDPAddr{IP: ips[0], Port: port}
+		network := "udp6"
+		if ips[0].To4() != nil {
+			network = "udp4"
+		}
+		target, err := net.ListenUDP(network, nil)
 		if err != nil {
-			return
+			target, err = net.ListenUDP("udp", nil)
+			if err != nil {
+				return true
+			}
 		}
 		// Join bursts overflow the default receive buffer before
 		// the reply loop drains it; match the listen sockets.
@@ -941,16 +1127,28 @@ func (s *Server) handleUDP(listen udpReplyWriter, clientAddr *net.UDPAddr, wire 
 		newCtr, err := s.newReplyCounter()
 		if err != nil {
 			target.Close()
-			return
+			return true
+		}
+		var literalIP net.IP
+		if host, _, err := net.SplitHostPort(pkt.Target); err == nil {
+			literalIP = net.ParseIP(host)
 		}
 		candidate := &udpSession{target: target, window: &ReplayWindow{}, windows: make(map[uint64]*ReplayWindow),
-			targetAddr: pkt.Target, key: key, replyKey: replyKey}
+			targetAddr: pkt.Target, dst: dst, literalIP: literalIP,
+			allowPrivate: s.cfg.AllowPrivate,
+			outQ:         make(chan []byte, udpReplyQueueCap),
+			done:         make(chan struct{})}
 		candidate.lastSeen.Store(s.nowTime().UnixNano())
 
 		s.mu.Lock()
-		if existing := s.udpSess[key]; existing != nil {
+		existing := s.udpSessByID[idKey]
+		if existing == nil {
+			existing = s.udpSess[addrKey]
+		}
+		if existing != nil {
 			// Lost a creation race: use the winner.
 			sess = existing
+			s.bindUDPLocked(sess, listen, clientAddr, pkt.SessionID, addrKey, idKey)
 			s.mu.Unlock()
 			target.Close()
 		} else {
@@ -958,25 +1156,32 @@ func (s *Server) handleUDP(listen udpReplyWriter, clientAddr *net.UDPAddr, wire 
 			if cap := s.udpSessionCap; cap > 0 && len(s.udpSess) >= cap {
 				evicted = s.evictOldestUDPLocked()
 			}
-			ctr := s.udpReply[replyKey]
+			// Shared reply counter: found by session ID or
+			// by client address (roaming/rotation keep the
+			// same counter, so reply nonces never repeat).
+			if s.udpReply == nil {
+				s.udpReply = make(map[string]*udpReplyCounter)
+			}
+			ctr := s.udpReply["i:"+strconv.FormatUint(pkt.SessionID, 10)]
+			if ctr == nil {
+				ctr = s.udpReply["a:"+clientAddr.String()]
+			}
 			if ctr == nil {
 				ctr = newCtr
-				s.udpReply[replyKey] = ctr
 			}
 			ctr.refs++
 			candidate.replyCtr = ctr
 			sess = candidate
-			s.udpSess[key] = sess
+			s.bindUDPLocked(sess, listen, clientAddr, pkt.SessionID, addrKey, idKey)
 			s.mu.Unlock()
 			if evicted != nil {
 				// Closing its socket ends its reply loop,
 				// which does the map/counter cleanup.
-				evicted.target.Close()
+				evicted.close()
 			}
 			go s.udpReplyLoop(listen, clientAddr, pkt.SessionID, sess)
 		}
 	}
-	sess.sessionID.Store(pkt.SessionID)
 	sess.winMu.Lock()
 	if sess.windows == nil {
 		sess.windows = make(map[uint64]*ReplayWindow)
@@ -991,11 +1196,12 @@ func (s *Server) handleUDP(listen udpReplyWriter, clientAddr *net.UDPAddr, wire 
 	}
 	sess.winMu.Unlock()
 	if err := win.Check(pkt.PacketID); err != nil {
-		return // replay: silent drop
+		return true // replay: silent drop
 	}
 	sess.lastSeen.Store(s.nowTime().UnixNano())
 	s.game.get().noteUDP() // 游戏包到达：大下载让路
-	sess.target.Write(pkt.Payload)
+	sess.target.WriteTo(pkt.Payload, sess.dst)
+	return true
 }
 
 // evictOldestUDPLocked removes the least-recently-used UDP
@@ -1009,12 +1215,44 @@ func (s *Server) evictOldestUDPLocked() *udpSession {
 		}
 	}
 	if oldest != nil {
-		delete(s.udpSess, oldest.key)
+		if s.udpSess[oldest.key] == oldest {
+			delete(s.udpSess, oldest.key)
+		}
+		if s.udpSessByID[oldest.idKey] == oldest {
+			delete(s.udpSessByID, oldest.idKey)
+		}
 	}
 	return oldest
 }
 
+// isTransientTargetError: ICMP unreachable/reset delivered
+// to the target socket drops one reply, never the session
+// (rebuilding would change the NAT source port).
+func isTransientTargetError(err error) bool {
+	return errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ECONNABORTED)
+}
+
 func (s *Server) udpReplyLoop(listen udpReplyWriter, clientAddr *net.UDPAddr, sessionID uint64, sess *udpSession) {
+	sess.mu.Lock()
+	if sess.listen == nil {
+		sess.listen = listen
+	}
+	if sess.clientAddr == nil {
+		sess.clientAddr = clientAddr
+	}
+	if sess.outQ == nil {
+		sess.outQ = make(chan []byte, udpReplyQueueCap)
+	}
+	if sess.done == nil {
+		sess.done = make(chan struct{})
+	}
+	sess.mu.Unlock()
+	if sess.sessionID.Load() == 0 {
+		sess.sessionID.Store(sessionID)
+	}
+	go s.udpReplyWriter(sess)
 	defer func() {
 		// Drop the session so a later packet to the same target
 		// builds a fresh one instead of writing to a dead socket.
@@ -1024,14 +1262,24 @@ func (s *Server) udpReplyLoop(listen udpReplyWriter, clientAddr *net.UDPAddr, se
 		if s.udpSess[sess.key] == sess {
 			delete(s.udpSess, sess.key)
 		}
+		if s.udpSessByID[sess.idKey] == sess {
+			delete(s.udpSessByID, sess.idKey)
+		}
 		if ctr := sess.replyCtr; ctr != nil {
 			ctr.refs--
-			if ctr.refs <= 0 && s.udpReply[sess.replyKey] == ctr {
-				delete(s.udpReply, sess.replyKey)
+			if ctr.refs <= 0 {
+				for k := range ctr.keys {
+					if s.udpReply[k] == ctr {
+						delete(s.udpReply, k)
+					}
+				}
+				if s.udpReply[sess.replyKey] == ctr {
+					delete(s.udpReply, sess.replyKey)
+				}
 			}
 		}
 		s.mu.Unlock()
-		sess.target.Close()
+		sess.close()
 	}()
 	buf := make([]byte, 65535)
 	for {
@@ -1042,25 +1290,54 @@ func (s *Server) udpReplyLoop(listen udpReplyWriter, clientAddr *net.UDPAddr, se
 			deadline = min
 		}
 		sess.target.SetReadDeadline(deadline)
-		n, err := sess.target.Read(buf)
+		n, src, err := sess.target.ReadFrom(buf)
 		if err != nil {
+			if isTransientTargetError(err) {
+				continue
+			}
 			if ne, ok := err.(net.Error); ok && ne.Timeout() &&
 				time.Since(time.Unix(0, sess.lastSeen.Load())) < udpIdleTimeout {
 				continue
 			}
 			return
 		}
-		sess.lastSeen.Store(s.nowTime().UnixNano())
-		wire, err := SealUDP(s.cfg.PSK, &UDPPacket{
-			SessionID: sess.sessionID.Load(), PacketID: sess.replyCtr.next.Add(1),
-			Target:  sess.targetAddr, // reply source address
-			Payload: append([]byte{}, buf[:n]...),
-		}, true)
-		if err != nil {
-			return
+		if !sess.replySourceOK(src) {
+			continue
 		}
-		s.game.get().udpStart()
-		listen.WriteToUDP(wire, clientAddr)
-		s.game.get().udpEnd()
+		sess.lastSeen.Store(s.nowTime().UnixNano())
+		sess.enqueueReply(append([]byte{}, buf[:n]...))
+	}
+}
+
+// udpReplyWriter is the only sender of replies for a
+// session: it seals queued payloads in order and writes
+// them to the session's current reply endpoint (which
+// follows roaming/rotation, see bindUDPLocked). A failed
+// write drops that reply, never the session.
+func (s *Server) udpReplyWriter(sess *udpSession) {
+	for {
+		select {
+		case <-sess.done:
+			return
+		case payload := <-sess.outQ:
+			if sess.replyCtr == nil {
+				continue
+			}
+			wire, err := SealUDP(s.cfg.PSK, &UDPPacket{
+				SessionID: sess.sessionID.Load(), PacketID: sess.replyCtr.next.Add(1),
+				Target:  sess.targetAddr, // reply source address
+				Payload: payload,
+			}, true)
+			if err != nil {
+				continue
+			}
+			listen, clientAddr := sess.endpoint()
+			if listen == nil || clientAddr == nil {
+				continue
+			}
+			s.game.get().udpStart()
+			listen.WriteToUDP(wire, clientAddr)
+			s.game.get().udpEnd()
+		}
 	}
 }
