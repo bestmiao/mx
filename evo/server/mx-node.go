@@ -1064,18 +1064,19 @@ func (c *udpChannel) writeQueuedFrame(frame []byte) {
 		c.sendFrame(frame) // 失败丢包（datagram 语义），不关通道
 		return
 	}
+	// No write deadline: a reply write stalled by flow
+	// control (bulk download on the same QUIC connection)
+	// must not kill the channel — the bounded outQ drops
+	// oldest frames meanwhile, and a dead client surfaces
+	// via the read side closing the channel, which unblocks
+	// this write. A deadline here closed the channel inside
+	// a minute of game join (new source port, game dropped).
 	c.writeMu.Lock()
-	c.client.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	n, err := c.client.Write(frame)
-	c.client.SetWriteDeadline(time.Time{})
+	_, err := c.client.Write(frame)
 	c.writeMu.Unlock()
-	if err != nil && n > 0 {
-		// Partial frame on the stream: framing is desynced,
-		// keeping the channel would corrupt every later frame.
+	if err != nil {
 		c.close()
 	}
-	// n == 0 error: drop this frame only; one slow session
-	// must not kill the channel.
 }
 
 // session 回包泵：PacketConn → 组帧 → 客户端
@@ -1313,7 +1314,7 @@ func readUDPFrame(reader io.Reader, deadlineConn udpFrameConn) (sid uint32, host
 }
 
 // readUDPFrameInto 从流中读一帧。deadlineConn 非空时：调用方已在其上
-// 设好长 deadline 等第一字节，读到第一字节后收紧到 30s（帧须尽快
+// 设好长 deadline 等第一字节，读到第一字节后收紧到 120s（帧须尽快
 // 发完）。IP 目标走 targetIP 返回（免 String/ParseIP 往返），域名
 // 走 host。buf 容量够时 payload 复用它（调用方须在下次调用前用完）。
 func readUDPFrameInto(reader io.Reader, deadlineConn udpFrameConn, buf []byte) (sid uint32, host string, targetIP net.IP, port uint16, payload []byte, err error) {
@@ -1322,7 +1323,7 @@ func readUDPFrameInto(reader io.Reader, deadlineConn udpFrameConn, buf []byte) (
 		return
 	}
 	if deadlineConn != nil {
-		deadlineConn.SetReadDeadline(time.Now().Add(30 * time.Second))
+		deadlineConn.SetReadDeadline(time.Now().Add(120 * time.Second)) // frame rest may stall behind bulk flow control; 30s killed game channel
 	}
 	if _, err = io.ReadFull(reader, head[1:5]); err != nil {
 		return
