@@ -407,6 +407,24 @@ service_active_for() { # 服务名
 service_active() { service_active_for "$SVC"; }
 ss_service_active() { service_active_for "$SS_SVC"; }
 
+# 重启并确认真的起来了：服务名 标签。失败重试一次。
+# 写 env/证书后必须走这里：只看 is-active 会被没重启成功的旧进程骗过
+# （旧进程还活着、拿着旧 PSK/临时证书，节点认证失败），重启失败
+# 也不能静默吞掉。
+restart_verify() {
+  local svc=$1 label=$2 try=0
+  while [ "$try" -lt 2 ]; do
+    try=$((try + 1))
+    if restart_service_for "$svc"; then
+      sleep 2
+      service_active_for "$svc" && return 0
+    fi
+    sleep 2
+  done
+  echo "警告：$label 服务重启后未确认运行，请检查端口是否被占用、服务状态是否正常。"
+  return 1
+}
+
 stop_service_for() { # 服务名，卸载用，失败不中断
   local svc=$1
   detect_os
@@ -527,8 +545,10 @@ sync_cert() {
     did_ss=1
   fi
   if [ "$restart" = restart ]; then
-    [ "$did_https" = 1 ] && { restart_service >/dev/null 2>&1 || true; }
-    [ "$did_ss" = 1 ] && { restart_ss_service >/dev/null 2>&1 || true; }
+    local rc=0
+    [ "$did_https" = 1 ] && { restart_verify "$SVC" HTTPS || rc=1; }
+    [ "$did_ss" = 1 ] && { restart_verify "$SS_SVC" SS || rc=1; }
+    return $rc
   fi
   return 0
 }
@@ -539,9 +559,11 @@ apply_cert() {
   local domain=$1 email=${2:-} proto=${3:-https}
   echo "申请证书（$domain）..."
   if issue_cert "$domain" "$email"; then
-    sync_cert "$domain" "$LE_DIR/live/$domain/fullchain.pem" \
-      "$LE_DIR/live/$domain/privkey.pem" restart "$proto"
-    sleep 1
+    if ! sync_cert "$domain" "$LE_DIR/live/$domain/fullchain.pem" \
+        "$LE_DIR/live/$domain/privkey.pem" restart "$proto"; then
+      echo "警告：证书已签发，但服务重启未确认，收尾会再重启一次。"
+      return 1
+    fi
     echo "证书已由 certbot 管理，自动续期。"
     return 0
   fi
@@ -930,6 +952,11 @@ install_https_node() {
   progress 90 "处理证书"
   ensure_cert https
 
+  # 收尾强制重启+验证：确保证书同步后跑的是新进程（新 env/新证书），
+  # 不是证书切换前那个旧进程。
+  progress 95 "重启确认"
+  restart_verify "$SVC" HTTPS || true
+
   progress_end
   progress 98 "收尾"
   [ "$ALL_MODE" = 1 ] || finish_install
@@ -1004,6 +1031,11 @@ install_ss_node() {
 
   progress 90 "处理证书"
   ensure_cert ss
+
+  # 收尾强制重启+验证：确保证书同步后跑的是新进程（新 env/新证书），
+  # 不是证书切换前那个旧进程。
+  progress 95 "重启确认"
+  restart_verify "$SS_SVC" SS || true
 
   progress_end
   progress 98 "收尾"
@@ -1092,17 +1124,14 @@ edit_https_node() {
 
   pick_cert "$nd"
   sync_cert "$nd" "$CERT" "$KEY" "" https
-  restarted=1
-  if restart_service; then
-    sleep 1
-    service_active || restarted=0
-  else
-    restarted=0
-  fi
   if [ "$CERT" != "$LE_DIR/live/$nd/fullchain.pem" ]; then
+    # 先按临时证书起服务给 certbot webroot 用，再申请真证书
+    restart_verify "$SVC" HTTPS || true
     apply_cert "$nd" "" https || true
-    service_active && restarted=1 || restarted=0
   fi
+  # 最后强制重启+验证，确保新 env/新证书被新进程加载
+  restarted=1
+  restart_verify "$SVC" HTTPS || restarted=0
   [ "$restarted" = 1 ] \
     || echo "警告：配置已保存，但服务重启失败，请检查端口是否被占用、服务状态是否正常。"
   install_shortcut
@@ -1145,17 +1174,14 @@ edit_ss_node() {
 
   pick_cert "$nd"
   sync_cert "$nd" "$CERT" "$KEY" "" ss
-  restarted=1
-  if restart_ss_service; then
-    sleep 1
-    ss_service_active || restarted=0
-  else
-    restarted=0
-  fi
   if [ "$CERT" != "$LE_DIR/live/$nd/fullchain.pem" ]; then
+    # 先按临时证书起服务给 certbot webroot 用，再申请真证书
+    restart_verify "$SS_SVC" SS || true
     apply_cert "$nd" "" ss || true
-    ss_service_active && restarted=1 || restarted=0
   fi
+  # 最后强制重启+验证，确保新 env/新证书被新进程加载
+  restarted=1
+  restart_verify "$SS_SVC" SS || restarted=0
   [ "$restarted" = 1 ] \
     || echo "警告：配置已保存，但 SS 服务重启失败，请检查端口是否被占用、服务状态是否正常。"
   install_shortcut
