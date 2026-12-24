@@ -20,7 +20,7 @@
 #       （mx=只卸载 HTTPS 节点、ss=只卸载 SS 节点，均保留 mx 命令；
 #       vless=只清理旧版服务残留；不带参数=全部卸载，连 mx 命令一起删）
 # 默认端口：HTTPS 443（TCP + UDP 真 HTTP/3，混淆 QUIC 跳跃 UDP 30000-30099）；
-#   SS 9443（TCP + UDP 跳跃 31000-31099，UDP 只回应能证明 PSK 的包：
+#   SS 8443（TCP + UDP 跳跃 31000-31099，UDP 只回应能证明 PSK 的包：
 #   SS TCP 认证敲门或有效 PSK 的 UDP 包本身，错包静默丢弃不回应）
 # 证书：两协议共用节点域名一张 Let's Encrypt 证书（certbot HTTP-01
 #   自动申请/续期，改域名时同步更新）；服务运行时走 80 端口 webroot
@@ -74,7 +74,7 @@ DEFAULT_USER=miao
 MX_DEFAULT_PORT=443
 MX_UDP_BASE=30000
 MX_UDP_HOP=100
-SS_DEFAULT_PORT=9443
+SS_DEFAULT_PORT=8443
 SS_UDP_BASE=31000
 SS_UDP_HOP=100
 ALL_MODE=0
