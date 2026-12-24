@@ -6,7 +6,7 @@
 #   主菜单：1 安装节点 / 2 查看节点 / 3 编辑节点 /
 #         4 卸载节点（只删节点，保留 mx 命令）/
 #         5 卸载脚本/全部卸载（节点+配置+证书+mx/px/mxpx 命令全删，确认回车=是）/
-#         6 开启BBR / 7 退出脚本
+#         6 开启BBR / 7 更新（脚本+核心一起更新，重启已装服务）/ 8 退出脚本
 #   安装子菜单：1 HTTPS / 2 SS / 3 全部安装（串行装两协议）/ 4 返回
 #   查看/编辑子菜单：1 HTTPS / 2 SS / 3 返回（查看无「查看全部」）
 #   卸载节点子菜单：1 HTTPS / 2 SS / 3 全部节点（保留 mx 命令）/ 4 返回
@@ -1387,6 +1387,51 @@ menu_uninstall_node() {
   done
 }
 
+# 更新：脚本本身（本地 mx 命令）+ mx-core 核心一起换最新，
+# 已装的 HTTPS/SS 服务强制重启并验证；凭据/端口/域名/链接不变
+# （不动 env 配置）。没装任何节点先提示安装。
+update_all() {
+  local rc=0
+  if ! https_installed && ! ss_installed; then
+    echo "还没安装节点，请先选「安装节点」安装，再更新。"
+    return 1
+  fi
+  command -v curl >/dev/null 2>&1 || install_deps
+  [ -n "$TMP" ] || TMP=$(mktemp -d)
+  echo "正在下载最新核心…"
+  if ! download_core "MX" "$BIN"; then
+    echo "更新失败：最新核心下载或校验失败，已装节点不受影响，凭据不变。"
+    return 1
+  fi
+  # SS 与 HTTPS 共用同一 mx-core；路径被改成不同时同步一份过去
+  if [ "$SS_BIN" != "$BIN" ]; then
+    mkdir -p "$(dirname "$SS_BIN")"
+    install -m 755 "$BIN" "$SS_BIN" || rc=1
+  fi
+  echo "正在更新脚本…"
+  mkdir -p "$(dirname "$SHORTCUT")" 2>/dev/null || true
+  if curl -fsSL https://raw.githubusercontent.com/bestmiao/mx/main/server/install-mx.sh \
+       -o "$SHORTCUT.tmp" 2>/dev/null \
+     && head -1 "$SHORTCUT.tmp" | grep -q '^#!/bin/bash' \
+     && bash -n "$SHORTCUT.tmp" 2>/dev/null \
+     && chmod +x "$SHORTCUT.tmp" && mv "$SHORTCUT.tmp" "$SHORTCUT"; then
+    make_shortcut_alias
+  else
+    rm -f "$SHORTCUT.tmp"
+    echo "警告：脚本更新失败（拉取或校验失败），核心已更新，节点不受影响。"
+    rc=1
+  fi
+  echo "正在重启已装服务…"
+  https_installed && { restart_verify "$SVC" HTTPS || rc=1; }
+  ss_installed && { restart_verify "$SS_SVC" SS || rc=1; }
+  if [ "$rc" = 0 ]; then
+    echo "更新完成：脚本和核心已是最新，凭据/端口/域名/链接不变。"
+  else
+    echo "更新已执行，但有警告，看上面提示；凭据/端口/域名/链接不变。"
+  fi
+  return "$rc"
+}
+
 menu() {
   local choice
   while true; do
@@ -1398,8 +1443,9 @@ menu() {
     echo "4. 卸载节点（保留 mx 命令）"
     echo "5. 卸载脚本/全部卸载（连 mx 命令一起删）"
     echo "6. 开启BBR"
-    echo "7. 退出脚本"
-    printf "请选择 [1-7]: "
+    echo "7. 更新"
+    echo "8. 退出脚本"
+    printf "请选择 [1-8]: "
     read -r choice || exit 0
     case "$choice" in
       1) menu_install ;;
@@ -1409,8 +1455,9 @@ menu() {
       5) # 全部卸载成功后 mx 命令已删，直接退出脚本；取消则回菜单
          if ( uninstall_full ); then exit 0; fi ;;
       6) ( enable_bbr ) || echo "开启BBR失败，看上面错误。" ;;
-      7) exit 0 ;;
-      *) echo "输入不对，请输入 1-7" ;;
+      7) ( update_all ) || echo "更新未完成，看上面错误。" ;;
+      8) exit 0 ;;
+      *) echo "输入不对，请输入 1-8" ;;
     esac
   done
 }
@@ -1420,6 +1467,7 @@ usage() {
   echo "  bash install-mx.sh            进编号菜单（安装后输入 mx 进菜单，旧 px/mxpx 也可）"
   echo "  bash install-mx.sh --proto mx|ss|all [--domain 域名] [--port 端口] [--user 账号] [--pass 密码] [--email 邮箱] [--name 节点名]"
   echo "      mx=HTTPS（旧 px/mxpx 同 mx）；ss=SS（--pass 为 PSK）；all=全部安装"
+  echo "  bash install-mx.sh update     更新脚本+核心并重启已装服务（凭据/链接不变）"
   echo "  bash install-mx.sh uninstall [mx|ss|vless]"
   echo "      mx=只卸载 HTTPS 节点、ss=只卸载 SS 节点（均保留 mx 命令）；"
   echo "      vless=只清理旧版服务残留；不带参数=全部卸载，连 mx 命令一起删"
@@ -1427,6 +1475,10 @@ usage() {
 }
 
 ARG_COUNT=$#
+if [ "$ARG_COUNT" -ge 1 ] && [ "$1" = "update" ]; then
+  update_all
+  exit $?
+fi
 if [ "$ARG_COUNT" -ge 1 ] && [ "$1" = "uninstall" ]; then
   case "${2:-}" in
     ""|all) uninstall_full ;;
