@@ -30,10 +30,10 @@ func TestBulkPacedByClassicGateUDP(t *testing.T) {
 	classicGameGate.noteUDP()
 	slow := bulkWriterFor(io.Discard, newGameGate(), classicGameGate)
 	start = time.Now()
-	if _, err := slow.Write(make([]byte, 64<<10)); err != nil {
+	if _, err := slow.Write(make([]byte, 256<<10)); err != nil {
 		t.Fatal(err)
 	}
-	// 64KiB at gameBulkRate (4MiB/s) is ~15ms of pacing.
+	// 256KiB at gameBulkRate (8MiB/s) is ~31ms of pacing.
 	if d := time.Since(start); d < 10*time.Millisecond {
 		t.Fatalf("bulk with classic-gate UDP active took %v, want paced >=10ms", d)
 	}

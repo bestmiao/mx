@@ -5,10 +5,10 @@ package ss
 // 大 TCP 的 32KiB 块排在游戏 UDP 帧前面就是队头阻塞。
 // 做法：每个会话一个 gameGate——
 //   - UDP 写包先登记（pending/last），不排队、不限速；
-//   - TCP 大写（>1400B）切成 4KiB 分片逐片发，每片发前若
+//   - TCP 大写（>1400B）切成 16KiB 分片逐片发，每片发前若
 //     有 UDP 正在发就短暂让路（上限 3ms，防 UDP 卡死时
 //     TCP 饿死）；
-//   - 同时在途的 TCP 分片最多 4 片（16KiB），其余在本地
+//   - 同时在途的 TCP 分片最多 2 片（32KiB），其余在本地
 //     等，不进 yamux/内核发送队列堵 UDP；
 //   - 小 TCP 写（<=1400B，交互/游戏 TCP）不切分不限流。
 // 下载方向同理：服务端 relay 写回客户端走同一 gate，
@@ -24,10 +24,10 @@ import (
 
 const (
 	gameSmallWrite = 1400
-	gameFragment   = 4096
+	gameFragment   = 16384
 	gameBulkSlots  = 2
 	gameYieldMax   = 3 * time.Millisecond
-	gameBulkRate   = 4 << 20 // bytes/s cap while UDP active (ping stability)
+	gameBulkRate   = 8 << 20 // bytes/s cap while UDP active (ping stability)
 	gameActiveFor  = 2 * time.Second
 )
 

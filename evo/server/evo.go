@@ -97,9 +97,9 @@ func yamuxConfig() *yamux.Config {
 	cfg.EnableKeepAlive = true
 	cfg.KeepAliveInterval = 15 * time.Second
 	cfg.ConnectionWriteTimeout = 120 * time.Second // ping pong queued behind bulk must not kill session at 15+30s
-	// 与客户端一致 1MiB 接收窗口（默认 256KiB 限 client→server
+	// 与客户端一致 4MiB 接收窗口（默认 256KiB 限 client→server
 	// 单流吞吐，尤其高 RTT 时）。
-	cfg.MaxStreamWindowSize = 256 << 10
+	cfg.MaxStreamWindowSize = 4 << 20 // 与客户端一致，高 RTT 单流吞吐
 	return cfg
 }
 
@@ -204,8 +204,10 @@ func quicServerConfig() *quic.Config {
 		// the /evo stream must not eat the whole connection
 		// window and flow-control-block game UDP frames on
 		// the sibling /udp stream (same QUIC connection).
-		InitialStreamReceiveWindow:     256 << 10,
-		InitialConnectionReceiveWindow: 4 << 20,
+		InitialStreamReceiveWindow:     4 << 20, // 高 RTT(洛杉矶~200ms)256KiB 限单流~1MB/s 且突发流来不及自动扩窗
+		MaxStreamReceiveWindow:         16 << 20,
+		InitialConnectionReceiveWindow: 16 << 20, // bulk must not eat the whole window and block /udp game frames
+		MaxConnectionReceiveWindow:     32 << 20,
 	}
 }
 

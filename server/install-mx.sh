@@ -80,40 +80,15 @@ SS_UDP_HOP=100
 ALL_MODE=0
 PREPARED=0
 TMP=""
-PROG_BASE=0
-PROG_SPAN=100
 PKG=""
 
-# ---- 安装进度条：单行刷新不刷屏 ----
-PROG_PCT=""
-progress() { # 百分比 阶段说明（全部安装时按 PROG_BASE/SPAN 映射到总进度）
-  local pct=$1 label=$2 filled bar i
-  [ "$pct" -gt 100 ] && pct=100
-  pct=$((PROG_BASE + pct * PROG_SPAN / 100))
-  PROG_PCT=$pct
-  filled=$(( pct * 30 / 100 ))
-  bar=""
-  i=0; while [ "$i" -lt 30 ]; do
-    if [ "$i" -lt "$filled" ]; then bar="${bar}#"; else bar="${bar}-"; fi
-    i=$((i + 1))
-  done
-  if [ -t 1 ]; then
-    printf '\r\033[K[%s] %3d%% %s' "$bar" "$pct" "$label"
-  else
-    printf '[%s] %3d%% %s\n' "$bar" "$pct" "$label"
-  fi
+# ---- 安装提示：普通文字，每步一行 ----
+progress() { # 阶段说明（第一个参数保留兼容旧调用，不显示百分比）
+  echo "$2"
 }
-progress_end() { # 收尾换行（进度条占的单行结束）
-  [ -n "$PROG_PCT" ] && [ -t 1 ] && printf '\n'
-  PROG_PCT=""
-}
+progress_end() { :; }
 die() {
-  if [ -n "${PROG_PCT:-}" ]; then
-    [ -t 1 ] && printf '\n'
-    echo "安装停在 ${PROG_PCT}%，错误：$*" >&2
-  else
-    echo "错误：$*" >&2
-  fi
+  echo "错误：$*" >&2
   exit 1
 }
 [ "$(id -u)" = "0" ] || [ -n "${MX_ALLOW_NONROOT:-${PX_ALLOW_NONROOT:-}}" ] || die "请用 root 运行"
@@ -197,17 +172,21 @@ url_encode() {
 mx_link() { echo "https://$(url_encode "$1"):$(url_encode "$2")@$3:$4#$5"; }
 
 # 呈现节点信息+链接（安装/查看/编辑共用；从 env 文件读）
+# 节点信息绿色显示（仅终端；非终端不带颜色码。链接本身保持纯文本，
+# 只有标签绿色，复制链接不污染）
+GREEN=""; RESET=""
+if [ -t 1 ]; then GREEN=$(printf '\033[32m'); RESET=$(printf '\033[0m'); fi
 print_node() { # 前缀
   local pre=$1 d pt nm
   d=$(env_get NODE_DOMAIN); pt=$(env_get NODE_PORT); nm=$(env_get NODE_NAME)
   pt=${pt:-$MX_DEFAULT_PORT}; nm=${nm:-${d%%.*}}
-  echo "${pre}协议：HTTPS"
-  echo "${pre}域名：$d"
-  echo "${pre}端口：$pt"
-  echo "${pre}账号：$(env_get NODE_USER)"
-  echo "${pre}密码：$(env_get NODE_PASS)"
-  echo "${pre}名称：$nm"
-  echo "${pre}节点链接：$(mx_link "$(env_get NODE_USER)" "$(env_get NODE_PASS)" "$d" "$pt" "$nm")"
+  echo "${GREEN}${pre}协议：HTTPS${RESET}"
+  echo "${GREEN}${pre}域名：$d${RESET}"
+  echo "${GREEN}${pre}端口：$pt${RESET}"
+  echo "${GREEN}${pre}账号：$(env_get NODE_USER)${RESET}"
+  echo "${GREEN}${pre}密码：$(env_get NODE_PASS)${RESET}"
+  echo "${GREEN}${pre}名称：$nm${RESET}"
+  echo "${GREEN}${pre}节点链接：${RESET}$(mx_link "$(env_get NODE_USER)" "$(env_get NODE_PASS)" "$d" "$pt" "$nm")"
 }
 
 # SS 节点链接：PSK 转 raw-url base64，带 UDP 跳跃段参数
@@ -221,12 +200,12 @@ print_ss_node() { # 前缀
   local pre=$1 d pt nm
   d=$(ss_env_get SS_DOMAIN); pt=$(ss_env_get SS_PORT); nm=$(ss_env_get SS_NAME)
   pt=${pt:-$SS_DEFAULT_PORT}; nm=${nm:-${d%%.*}}
-  echo "${pre}协议：SS"
-  echo "${pre}域名：$d"
-  echo "${pre}端口：$pt"
-  echo "${pre}PSK：$(ss_env_get SS_PSK)"
-  echo "${pre}名称：$nm"
-  echo "${pre}节点链接：$(ss_link "$(ss_env_get SS_PSK)" "$d" "$pt" "$nm")"
+  echo "${GREEN}${pre}协议：SS${RESET}"
+  echo "${GREEN}${pre}域名：$d${RESET}"
+  echo "${GREEN}${pre}端口：$pt${RESET}"
+  echo "${GREEN}${pre}PSK：$(ss_env_get SS_PSK)${RESET}"
+  echo "${GREEN}${pre}名称：$nm${RESET}"
+  echo "${GREEN}${pre}节点链接：${RESET}$(ss_link "$(ss_env_get SS_PSK)" "$d" "$pt" "$nm")"
 }
 
 # 提问，回车保留原值：标签 原值，结果打到 stdout（提示走 stderr，不污染捕获）
@@ -837,7 +816,7 @@ json_field() {
 }
 
 # 安装前共用准备：依赖+源码只做一次（全部安装两协议共用，串行编译、
-# 每协议编译完清缓存，小盘峰值只占一份）。进度由调用方打。
+# 每协议编译完清缓存，小盘峰值只占一份）。
 prepare_install() {
   [ "$PREPARED" = 1 ] && return 0
   install_deps
@@ -1050,23 +1029,21 @@ install_ss_node() {
 }
 
 # 全部安装：HTTPS 与 SS 串行装（一个装完确认服务再装下一个），
-# 依赖/源码/证书共用，进度条按总进度映射（HTTPS 0-50%，SS 50-100%）。
+# 依赖/源码/证书共用。
 install_all() {
   local domain email name
   ALL_MODE=1
-  PROG_BASE=0; PROG_SPAN=50
   install_https_node
   if ! service_active; then
-    ALL_MODE=0; PROG_BASE=0; PROG_SPAN=100
+    ALL_MODE=0
     die "HTTPS 服务未确认运行，停止全部安装（SS 未装）；检查后重跑，凭据不变"
   fi
   domain=$DOMAIN; email=$EMAIL; name=$NAME
   DOMAIN=$domain; EMAIL=$email; NAME=$name
   PORT=""; USER_NAME=""; PASS=""
-  PROG_BASE=50; PROG_SPAN=50
   install_ss_node
   finish_install
-  ALL_MODE=0; PROG_BASE=0; PROG_SPAN=100
+  ALL_MODE=0
   if ! ss_service_active; then
     echo "警告：SS 服务未确认运行，请检查服务状态后重跑本脚本。"
   fi
