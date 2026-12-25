@@ -20,10 +20,10 @@ func TestBulkPacedByExtraGateUDP(t *testing.T) {
 	}
 
 	extra := newGameGate()
-	extra.noteUDP()
+	for i := 0; i < 20; i++ { extra.noteUDP() }
 	slow := bulkWriterFor(io.Discard, newGameGate(), extra)
 	start = time.Now()
-	if _, err := slow.Write(make([]byte, 256<<10)); err != nil {
+	if _, err := slow.Write(make([]byte, 1<<20)); err != nil {
 		t.Fatal(err)
 	}
 	if d := time.Since(start); d < 10*time.Millisecond {

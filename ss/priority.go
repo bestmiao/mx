@@ -25,9 +25,9 @@ import (
 const (
 	gameSmallWrite = 1400
 	gameFragment   = 16384
-	gameBulkSlots  = 2
+	gameBulkSlots  = 8
 	gameYieldMax   = 3 * time.Millisecond
-	gameBulkRate   = 8 << 20 // bytes/s cap while UDP active (ping stability)
+	gameBulkRate   = 24 << 20 // bytes/s cap while sustained game UDP active
 	gameActiveFor  = 2 * time.Second
 )
 
@@ -37,6 +37,8 @@ type gameGate struct {
 	sem      chan struct{}
 	paceMu   sync.Mutex
 	nextBulk time.Time
+	udpWinStart atomic.Int64
+	udpWinCount atomic.Int32
 }
 
 func newGameGate() *gameGate { return newGameGateSlots(gameBulkSlots) }
@@ -54,7 +56,7 @@ func (g *gameGate) udpStart() {
 		return
 	}
 	g.pending.Add(1)
-	g.lastUDP.Store(time.Now().UnixNano())
+	g.markUDP()
 }
 
 func (g *gameGate) udpEnd() {
@@ -69,8 +71,42 @@ func (g *gameGate) udpEnd() {
 // (server side: a game packet just arrived / a reply is due).
 func (g *gameGate) noteUDP() {
 	if g != nil {
-		g.lastUDP.Store(time.Now().UnixNano())
+		g.markUDP()
 	}
+}
+
+
+// markUDP records one UDP packet. Pacing only engages for
+// sustained UDP (game/voice: many packets per second); a few
+// DNS/web-QUIC packets during page load must not cap video
+// downloads (that was the ppf thumbnail/video slowness).
+func (g *gameGate) markUDP() {
+	now := time.Now()
+	g.lastUDP.Store(now.UnixNano())
+	start := g.udpWinStart.Load()
+	if start == 0 || now.UnixNano()-start > int64(time.Second) {
+		if g.udpWinStart.CompareAndSwap(start, now.UnixNano()) {
+			g.udpWinCount.Store(1)
+			return
+		}
+	}
+	g.udpWinCount.Add(1)
+}
+
+// sustainedUDP reports game-like UDP: >=12 packets in the
+// current 1s window and activity within gameActiveFor.
+func (g *gameGate) sustainedUDP() bool {
+	if g == nil {
+		return false
+	}
+	last := g.lastUDP.Load()
+	if last == 0 || time.Since(time.Unix(0, last)) > gameActiveFor {
+		return false
+	}
+	if time.Now().UnixNano()-g.udpWinStart.Load() > int64(2*time.Second) {
+		return false
+	}
+	return g.udpWinCount.Load() >= 12
 }
 
 // yieldToUDP briefly holds a bulk fragment while a UDP packet
@@ -110,7 +146,7 @@ func (g *gameGate) paceBulk(n int) { g.paceBulkFor(n, g) }
 // connection; checking only the yamux gate meant pacing never
 // engaged and bulk starved the game flow (Roblox join timeout).
 func (g *gameGate) paceBulkFor(n int, peer *gameGate) {
-	if g == nil || (!g.udpActive() && !peer.udpActive()) {
+	if g == nil || (!g.sustainedUDP() && !peer.sustainedUDP()) {
 		return
 	}
 	interval := time.Duration(int64(n) * int64(time.Second) / gameBulkRate)

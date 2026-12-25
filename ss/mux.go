@@ -25,7 +25,7 @@ func muxConfig() *yamux.Config {
 	cfg.EnableKeepAlive = true
 	cfg.KeepAliveInterval = 15 * time.Second
 	cfg.ConnectionWriteTimeout = 120 * time.Second // ping pong queued behind bulk must not kill session at 15+30s
-	cfg.MaxStreamWindowSize = 4 << 20              // 与客户端一致，高 RTT 单流吞吐
+	cfg.MaxStreamWindowSize = 16 << 20              // 与客户端一致，高 RTT 单流吞吐
 	return cfg
 }
 

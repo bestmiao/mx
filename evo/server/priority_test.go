@@ -27,13 +27,13 @@ func TestBulkPacedByClassicGateUDP(t *testing.T) {
 	// the yamux session gate itself saw no UDP.
 	saved := classicGameGate.lastUDP.Load()
 	defer classicGameGate.lastUDP.Store(saved)
-	classicGameGate.noteUDP()
+	for i := 0; i < 20; i++ { classicGameGate.noteUDP() }
 	slow := bulkWriterFor(io.Discard, newGameGate(), classicGameGate)
 	start = time.Now()
-	if _, err := slow.Write(make([]byte, 256<<10)); err != nil {
+	if _, err := slow.Write(make([]byte, 1<<20)); err != nil {
 		t.Fatal(err)
 	}
-	// 256KiB at gameBulkRate (8MiB/s) is ~31ms of pacing.
+	// 256KiB at gameBulkRate (24MiB/s) is ~42ms of pacing.
 	if d := time.Since(start); d < 10*time.Millisecond {
 		t.Fatalf("bulk with classic-gate UDP active took %v, want paced >=10ms", d)
 	}
