@@ -1,7 +1,6 @@
 #!/bin/bash
-# MX-REALITY 一键安装：可选 Reality Vision（sing-box 内核）
-# 或 Reality XHTTP（Xray 内核），只装所选内核；链接 vless://，
-# 第三方客户端 Xray/sing-box 能连。
+# MX-REALITY 一键安装：Reality Vision（sing-box 内核）；
+# 链接 vless://，第三方客户端能连。
 # 安装时可选域名方式：
 #   1. 有域名：Home Media Center 伪装站（mx-decoy 小服务
 #      只监听本机 127.0.0.1:8444 作 dest，自己域名证书、
@@ -16,21 +15,20 @@
 #         5 卸载脚本 / 6 开启BBR /
 #         7 更新（脚本 + 内核 + decoy）/ 0 退出
 #   bash install-reality.sh [--proto reality]
-#       [--transport vision|xhttp] [--path /路径]
 #       [--mode domain|nodomain] [--domain 域名]
 #       [--endpoint 连接地址] [--region HK|SG|JP|TW|KR|US|CA|EU|GB|GLOBAL]
 #       [--target 目标域名] [--port 端口] [--email 邮箱]
 #       [--name 节点名]
 #       （--user/--pass 不用填，REALITY 凭据是自动生成的
 #       uuid/密钥/short id）
-#   bash install-reality.sh update   更新脚本+所选内核+mx-decoy（同菜单 7）
+#   bash install-reality.sh update   更新脚本+sing-box+mx-decoy（同菜单 7）
 #   bash install-reality.sh uninstall [reality]
 #       （reality=卸载节点，保留 mx 命令；不带参数=全部
 #       卸载，连 mx 命令一起删）
 # 默认端口 8443（可手填，如填 443），TCP 双栈监听，
 #   纯 IPv6 可用。装时避开 80 与伪装站本机端口 8444。
-# 内核：官方 Release 固定版本下载并校验 sha256，只装所选
-# 内核本体一个二进制。Alpine(musl) 用 sing-box 的 -musl 包，
+# 内核：官方 Release 固定版本下载并校验 sha256，只装
+# sing-box 本体一个二进制。Alpine(musl) 用 sing-box 的 -musl 包，
 # 不能用 glibc 包（会报 required file not found）。
 # 证书：有域名方式为节点域名申请一张 Let's Encrypt 证书
 #   （certbot HTTP-01 standalone 自动申请/续期）；无域名方式
@@ -52,11 +50,8 @@ SB_SHA256_ARM64=ec4d676f4f92b6f75065eb9b8e5ea9a3f4181d0624ba1517b5bebd4409bf4182
 SB_SHA256_AMD64_MUSL=95f82cd869cb8589c8f76964bfb9d6ec9eb60cfc16bcaf6ba9c16cba5378036e
 SB_SHA256_ARM64_MUSL=e3baa266d0cdc3e893802c49464455fc043cf0e2712946ea438d01aad2a0624a
 SB_BASE_URL=${MX_SB_BASE_URL:-https://github.com/SagerNet/sing-box/releases/download}
+# 历史迁移：旧版 Xray 二进制，安装/更新/卸载时清理
 XRAY_BIN=${MX_XRAY_BIN:-/usr/local/bin/xray}
-XRAY_VERSION=${MX_XRAY_VERSION:-26.12.22}
-XRAY_SHA256_AMD64=70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e
-XRAY_SHA256_ARM64=8285bb6947cd549abdee391ec022860bdf1230a410b4fc57bd2ecbedbe9c4bd6
-XRAY_BASE_URL=${MX_XRAY_BASE_URL:-https://github.com/XTLS/Xray-core/releases/download}
 REALITY_SVC=mx-reality
 DECOY_SVC=mx-decoy
 DECOY_PORT=${MX_DECOY_PORT:-8444}
@@ -128,17 +123,15 @@ reality_mode() {
   m=$(env_get_from "$REALITY_ENV" REALITY_MODE)
   case "$m" in domain|nodomain) echo "$m" ;; *) echo domain ;; esac
 }
-# 传输方式：vision=sing-box，xhttp=Xray。旧 env 无此键按 vision。
-reality_transport() {
-  local t
-  t=$(env_get_from "$REALITY_ENV" REALITY_TRANSPORT)
-  case "$t" in xhttp) echo xhttp ;; *) echo vision ;; esac
+# 旧版 env 可能留有已删除协议的标记，安装/更新时迁移清理。
+old_transport_marked() {
+  [ "$(env_get_from "$REALITY_ENV" REALITY_TRANSPORT)" = xhttp ]
 }
-transport_label() {
-  if [ "$1" = xhttp ]; then echo "Reality XHTTP"; else echo "Reality Vision"; fi
-}
-core_label() {
-  if [ "$1" = xhttp ]; then echo "Xray"; else echo "sing-box"; fi
+cleanup_old_xray() { rm -f "$XRAY_BIN"; }
+migrate_reality_env() {
+  [ -f "$REALITY_ENV" ] || return 0
+  sed -i '/^REALITY_TRANSPORT=/d;/^REALITY_PATH=/d' "$REALITY_ENV"
+  chmod 600 "$REALITY_ENV"
 }
 reality_endpoint() {
   local e
@@ -171,28 +164,22 @@ GREEN=""; RESET=""
 if [ -t 1 ]; then GREEN=$(printf '\033[32m'); RESET=$(printf '\033[0m'); fi
 # MX-REALITY 节点链接：标准 vless://，第三方客户端直接导入。
 # 连接地址与 SNI 分开：无域名时地址是 VPS 地址，SNI 是目标域名。
-reality_link() { # uuid 连接地址 端口 公钥 sid 名称 SNI 传输 路径
-  local host=$2 encpath
+reality_link() { # uuid 连接地址 端口 公钥 sid 名称 SNI
+  local host=$2
   case "$host" in *:*) case "$host" in \[*\]) ;; *) host="[$host]" ;; esac ;; esac
-  if [ "${8:-vision}" = xhttp ]; then
-    encpath=$(printf '%s' "${9:-/}" | sed 's#/#%2F#g')
-    echo "vless://$1@$host:$3?encryption=none&security=reality&sni=$7&fp=chrome&pbk=$4&sid=$5&type=xhttp&path=$encpath&mode=auto#$6"
-  else
-    echo "vless://$1@$host:$3?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$7&fp=chrome&pbk=$4&sid=$5&type=tcp#$6"
-  fi
+  echo "vless://$1@$host:$3?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$7&fp=chrome&pbk=$4&sid=$5&type=tcp#$6"
 }
 print_reality_node() { # 前缀
-  local pre=$1 mode endpoint sni pt nm region target transport xpath
+  local pre=$1 mode endpoint sni pt nm region target
   mode=$(reality_mode)
-  transport=$(reality_transport)
-  xpath=$(env_get_from "$REALITY_ENV" REALITY_PATH); xpath=${xpath:-/}
   endpoint=$(reality_endpoint)
   sni=$(reality_sni)
   pt=$(env_get_from "$REALITY_ENV" REALITY_PORT); pt=${pt:-$REALITY_DEFAULT_PORT}
   nm=$(env_get_from "$REALITY_ENV" REALITY_NAME); nm=${nm:-${endpoint%%.*}}
   region=$(env_get_from "$REALITY_ENV" REALITY_REGION)
   target=$(env_get_from "$REALITY_ENV" REALITY_TARGET)
-  echo "${GREEN}${pre}协议：MX-REALITY $(transport_label "$transport")（$(core_label "$transport")）  端口：$pt${RESET}"
+  echo "${GREEN}${pre}协议：MX-REALITY  端口：$pt${RESET}"
+  if old_transport_marked; then echo "${GREEN}${pre}旧版设置，请选 7 更新迁移${RESET}"; fi
   if [ "$mode" = nodomain ]; then
     echo "${GREEN}${pre}方式：无域名 · $(region_label "${region:-GLOBAL}") · ${target:-$sni}${RESET}"
   else
@@ -202,8 +189,7 @@ print_reality_node() { # 前缀
   echo "${GREEN}${pre}连接地址：$endpoint${RESET}"
   echo "${GREEN}${pre}SNI：$sni${RESET}"
   echo "${GREEN}${pre}名称：$nm${RESET}"
-  [ "$transport" = xhttp ] && echo "${GREEN}${pre}路径：$xpath${RESET}"
-  echo "${GREEN}${pre}节点链接：$(reality_link "$(env_get_from "$REALITY_ENV" REALITY_UUID)" "$endpoint" "$pt" "$(env_get_from "$REALITY_ENV" REALITY_PUB)" "$(env_get_from "$REALITY_ENV" REALITY_SID)" "$nm" "$sni" "$transport" "$xpath")${RESET}"
+  echo "${GREEN}${pre}节点链接：$(reality_link "$(env_get_from "$REALITY_ENV" REALITY_UUID)" "$endpoint" "$pt" "$(env_get_from "$REALITY_ENV" REALITY_PUB)" "$(env_get_from "$REALITY_ENV" REALITY_SID)" "$nm" "$sni")${RESET}"
 }
 
 # 提问，回车保留原值：标签 原值，结果打到 stdout（提示走 stderr，不污染捕获）
@@ -849,16 +835,13 @@ require_free_mb() { # 需要 MB 说明
   fi
 }
 
-install_deps() { # [domain|nodomain] [vision|xhttp]：只装缺的；无域名不装 certbot
-  local mode=${1:-domain} transport=${2:-vision} pkgs=""
+install_deps() { # [domain|nodomain]：只装缺的；无域名不装 certbot
+  local mode=${1:-domain} pkgs=""
   command -v curl >/dev/null 2>&1 || pkgs="$pkgs curl"
   command -v openssl >/dev/null 2>&1 || pkgs="$pkgs openssl"
   [ -f /etc/ssl/certs/ca-certificates.crt ] || pkgs="$pkgs ca-certificates"
   if [ "$mode" = domain ]; then
     command -v certbot >/dev/null 2>&1 || pkgs="$pkgs certbot"
-  fi
-  if [ "$transport" = xhttp ]; then
-    command -v unzip >/dev/null 2>&1 || pkgs="$pkgs unzip"
   fi
   [ -n "$pkgs" ] || return 0
   detect_os
@@ -937,9 +920,9 @@ ensure_decoy() {
 }
 
 # 安装前准备：依赖只装缺的，临时目录用完即删。
-prepare_install() { # [domain|nodomain] [vision|xhttp]
+prepare_install() { # [domain|nodomain]
   [ "$PREPARED" = 1 ] && return 0
-  install_deps "${1:-domain}" "${2:-vision}"
+  install_deps "${1:-domain}"
   mkdir -p "$CFG_DIR"
   if [ "${1:-domain}" = domain ]; then
     mkdir -p "$ACME_WEBROOT/.well-known/acme-challenge"
@@ -1034,76 +1017,11 @@ download_singbox() {
   esac
 }
 
-# 下载官方 Xray 固定版并校验 sha256，只解压 xray 本体
-# （不装 geoip/geosite 数据文件，省 1G 硬盘）。Xray 是
-# 静态二进制，Alpine/Debian 都能跑。
-download_xray() {
-  local arch asset want got tmpbin out
-  detect_os
-  if [ -x "$XRAY_BIN" ] && "$XRAY_BIN" version 2>/dev/null | head -1 | grep -q "Xray $XRAY_VERSION"; then
-    return 0
-  fi
-  case "$(uname -m)" in
-    x86_64|amd64) arch=64; want=$XRAY_SHA256_AMD64 ;;
-    aarch64|arm64) arch=arm64-v8a; want=$XRAY_SHA256_ARM64 ;;
-    *) die "Xray 不支持这个架构：$(uname -m)" ;;
-  esac
-  if [ -x "$XRAY_BIN" ]; then
-    require_free_mb 96 "更新 Xray"
-  else
-    require_free_mb 64 "安装 Xray"
-  fi
-  asset=Xray-linux-$arch.zip
-  [ -n "$TMP" ] || make_tmp
-  echo "下载 Xray 内核 v$XRAY_VERSION（$arch）…"
-  if [ -n "${MX_XRAY_ZIP:-}" ]; then
-    cp "$MX_XRAY_ZIP" "$TMP/$asset" || die "Xray 本地包读取失败"
-  else
-    curl -fsSL --connect-timeout 15 --retry 3 --retry-delay 2 --max-time 600 \
-      "$XRAY_BASE_URL/v$XRAY_VERSION/$asset" -o "$TMP/$asset" \
-      || { rm -f "$TMP/$asset"; die "Xray 下载失败，检查网络后重跑（已装节点不受影响）"; }
-  fi
-  if command -v sha256sum >/dev/null 2>&1; then
-    got=$(sha256sum "$TMP/$asset" | awk '{ print $1 }')
-  else
-    got=$(openssl dgst -sha256 "$TMP/$asset" | awk '{ print $NF }')
-  fi
-  if [ "$got" != "$want" ]; then
-    rm -f "$TMP/$asset"
-    die "Xray 校验失败（sha256 不对），已拒绝安装"
-  fi
-  mkdir -p "$(dirname "$XRAY_BIN")"
-  tmpbin="$XRAY_BIN.tmp.$$"
-  rm -f "$tmpbin"
-  if ! unzip -p "$TMP/$asset" xray > "$tmpbin" 2>/dev/null; then
-    rm -f "$tmpbin" "$TMP/$asset"
-    die "Xray 解压失败（需要 unzip）"
-  fi
-  rm -f "$TMP/$asset"
-  [ -s "$tmpbin" ] || { rm -f "$tmpbin"; die "Xray 包里没有本体二进制"; }
-  chmod 755 "$tmpbin" || { rm -f "$tmpbin"; die "写入 Xray 失败（磁盘空间不足？）"; }
-  mv "$tmpbin" "$XRAY_BIN" || { rm -f "$tmpbin"; die "写入 Xray 失败（磁盘空间不足？）"; }
-  out=$("$XRAY_BIN" version 2>&1 | head -1) || true
-  case "$out" in
-    *"Xray $XRAY_VERSION"*) ;;
-    *) die "Xray 无法运行（架构不匹配）：$XRAY_BIN 输出：${out:-无输出}" ;;
-  esac
-}
-
-# 只装所选传输的内核
-download_core() { # vision|xhttp
-  if [ "$1" = xhttp ]; then download_xray; else download_singbox; fi
-}
-# 切换传输后清掉另一内核（只留所选，省 1G 硬盘）
-cleanup_unused_core() { # vision|xhttp
-  if [ "$1" = xhttp ]; then rm -f "$SB_BIN"; else rm -f "$XRAY_BIN"; fi
-}
-
 # reality.env：值已校验（域名/地址/uuid/密钥/sid 均无空格与
 # shell 元字符）。REALITY_DOMAIN 保留兼容旧版：有域名时是
 # 自己的域名，无域名时与连接地址相同；真正的 SNI 看
 # REALITY_SNI，目标域名看 REALITY_TARGET。
-write_reality_env() { # 方式 连接地址 端口 名称 uuid 私钥 公钥 sid 证书 私钥文件 SNI 目标 地区 类型 传输 路径
+write_reality_env() { # 方式 连接地址 端口 名称 uuid 私钥 公钥 sid 证书 私钥文件 SNI 目标 地区 类型
   mkdir -p "$CFG_DIR"
   cat > "$REALITY_ENV" <<EOF
 REALITY_MODE=$1
@@ -1121,25 +1039,20 @@ REALITY_SNI=${11}
 REALITY_TARGET=${12}
 REALITY_REGION=${13}
 REALITY_CDN=${14}
-REALITY_TRANSPORT=${15:-vision}
-REALITY_PATH=${16:-}
 EOF
   chmod 600 "$REALITY_ENV"
 }
 
-# 内核配置：Vision 走 sing-box，XHTTP 走 Xray，配置文件
-# 同一个 reality.json。有域名 dest 是本机 decoy 伪装站；
+# 内核配置：sing-box。 有域名 dest 是本机 decoy 伪装站；
 # 无域名 dest 直接是目标域名 443。
 write_reality_config() {
-  local mode transport sni pt uuid priv sid dest dest_port xpath
+  local mode sni pt uuid priv sid dest dest_port
   mode=$(reality_mode)
-  transport=$(reality_transport)
   sni=$(reality_sni)
   pt=$(env_get_from "$REALITY_ENV" REALITY_PORT); pt=${pt:-$REALITY_DEFAULT_PORT}
   uuid=$(env_get_from "$REALITY_ENV" REALITY_UUID)
   priv=$(env_get_from "$REALITY_ENV" REALITY_PRIV)
   sid=$(env_get_from "$REALITY_ENV" REALITY_SID)
-  xpath=$(env_get_from "$REALITY_ENV" REALITY_PATH); xpath=${xpath:-/}
   if [ "$mode" = nodomain ]; then
     dest=$(env_get_from "$REALITY_ENV" REALITY_TARGET); dest=${dest:-$sni}
     dest_port=443
@@ -1148,40 +1061,7 @@ write_reality_config() {
     dest_port=$DECOY_PORT
   fi
   mkdir -p "$CFG_DIR"
-  if [ "$transport" = xhttp ]; then
-    cat > "$SB_CFG" <<EOF
-{
-  "log": { "loglevel": "error" },
-  "inbounds": [
-    {
-      "tag": "mx-reality",
-      "listen": "::",
-      "port": $pt,
-      "protocol": "vless",
-      "settings": {
-        "clients": [ { "id": "$uuid" } ],
-        "decryption": "none"
-      },
-      "streamSettings": {
-        "network": "xhttp",
-        "security": "reality",
-        "realitySettings": {
-          "show": false,
-          "dest": "$dest:$dest_port",
-          "xver": 0,
-          "serverNames": [ "$sni" ],
-          "privateKey": "$priv",
-          "shortIds": [ "$sid" ]
-        },
-        "xhttpSettings": { "path": "$xpath", "mode": "auto" }
-      }
-    }
-  ],
-  "outbounds": [ { "protocol": "freedom", "tag": "direct" } ]
-}
-EOF
-  else
-    cat > "$SB_CFG" <<EOF
+  cat > "$SB_CFG" <<EOF
 {
   "log": { "level": "error" },
   "inbounds": [
@@ -1206,23 +1086,16 @@ EOF
   "outbounds": [ { "type": "direct", "tag": "direct" } ]
 }
 EOF
-  fi
   chmod 600 "$SB_CFG"
-  if [ "$transport" = xhttp ]; then
-    if [ -x "$XRAY_BIN" ]; then
-      "$XRAY_BIN" run -test -config "$SB_CFG" >/dev/null 2>&1 \
-        || die "Xray 配置校验失败，未启动（检查端口/域名/路径）"
-    fi
-  elif [ -x "$SB_BIN" ]; then
+  if [ -x "$SB_BIN" ]; then
     "$SB_BIN" check -c "$SB_CFG" >/dev/null 2>&1 \
       || die "sing-box 配置校验失败，未启动（检查端口/域名）"
   fi
 }
 
 write_reality_services() {
-  local mode transport d cert key
+  local mode d cert key
   mode=$(reality_mode)
-  transport=$(reality_transport)
   if [ "$mode" = nodomain ]; then
     # 无域名：不装/不启 decoy，清掉旧服务与二进制
     stop_service_for "$DECOY_SVC"
@@ -1235,13 +1108,8 @@ write_reality_services() {
       "-listen 127.0.0.1:$DECOY_PORT -domain $d -cert $cert -key $key" \
       "$REALITY_ENV" "MX-REALITY decoy site"
   fi
-  if [ "$transport" = xhttp ]; then
-    write_service_for "$REALITY_SVC" "$XRAY_BIN" "run -config $SB_CFG" \
-      "$REALITY_ENV" "MX-REALITY node server (Xray XHTTP)"
-  else
-    write_service_for "$REALITY_SVC" "$SB_BIN" "run -c $SB_CFG" \
-      "$REALITY_ENV" "MX-REALITY node server (sing-box Vision)"
-  fi
+  write_service_for "$REALITY_SVC" "$SB_BIN" "run -c $SB_CFG" \
+    "$REALITY_ENV" "MX-REALITY node server"
 }
 
 restart_reality_verify() {
@@ -1279,25 +1147,6 @@ ensure_cert_reality() {
       echo "17 3 * * * certbot renew --quiet"
     } | crontab - || echo "警告：证书续期 cron 设置失败，请手动加 certbot renew 定时任务。"
   fi
-}
-
-# 选择传输方式，结果写全局 TRANSPORT。$1=默认值
-choose_transport() {
-  local def=${1:-vision} defnum=1 choice
-  [ "$def" = xhttp ] && defnum=2
-  if [ -n "${TRANSPORT:-}" ]; then
-    case "$TRANSPORT" in vision|xhttp) return 0 ;; esac
-  fi
-  echo "" >&2
-  echo "安装节点 · 选择协议" >&2
-  echo "  1. Reality Vision" >&2
-  echo "  2. Reality XHTTP" >&2
-  choice=$(ask_keep "请选择 [1-2]（回车 $defnum）" "$defnum")
-  case "$choice" in
-    1) TRANSPORT=vision ;;
-    2) TRANSPORT=xhttp ;;
-    *) TRANSPORT=$def ;;
-  esac
 }
 
 # 选择域名方式，结果写全局 MODE。$1=默认值
@@ -1344,42 +1193,26 @@ gen_uuid() {
     "$(printf '%s' "$hex" | cut -c18-20)" "$(printf '%s' "$hex" | cut -c21-32)"
 }
 
-# 生成/沿用凭据，结果写全局 UUID/PRIV/PUB/SID/XPATH
-# （切换域名方式/传输方式都不变）。$1=传输方式
+# 生成/沿用凭据，结果写全局 UUID/PRIV/PUB/SID
+# （切换域名方式不变，旧版迁移也不变）。
 ensure_credentials() {
-  local transport=${1:-vision} keys out
+  local keys
   UUID=$(env_get_from "$REALITY_ENV" REALITY_UUID)
   PRIV=$(env_get_from "$REALITY_ENV" REALITY_PRIV)
   PUB=$(env_get_from "$REALITY_ENV" REALITY_PUB)
   SID=$(env_get_from "$REALITY_ENV" REALITY_SID)
-  XPATH=${XPATH:-$(env_get_from "$REALITY_ENV" REALITY_PATH)}
   if [ -z "$UUID" ]; then
     UUID=$(gen_uuid) || die "生成 uuid 失败（/proc、od、openssl 都不可用）"
   fi
   if [ -z "$PRIV" ] || [ -z "$PUB" ]; then
-    if [ "$transport" = xhttp ]; then
-      keys=$("$XRAY_BIN" x25519 2>&1) \
-        || die "生成 REALITY 密钥失败：$XRAY_BIN x25519 输出：$keys"
-      PRIV=$(printf '%s\n' "$keys" | sed -n 's/^PrivateKey: //p')
-      PUB=$(printf '%s\n' "$keys" | sed -n 's/^Password (PublicKey): //p')
-      [ -n "$PUB" ] || PUB=$(printf '%s\n' "$keys" | sed -n 's/^PublicKey: //p')
-    else
-      keys=$("$SB_BIN" generate reality-keypair 2>&1) \
-        || die "生成 REALITY 密钥失败：$SB_BIN 输出：$keys"
-      PRIV=$(printf '%s\n' "$keys" | sed -n 's/^PrivateKey: //p')
-      PUB=$(printf '%s\n' "$keys" | sed -n 's/^PublicKey: //p')
-    fi
+    keys=$("$SB_BIN" generate reality-keypair 2>&1) \
+      || die "生成 REALITY 密钥失败：$SB_BIN 输出：$keys"
+    PRIV=$(printf '%s\n' "$keys" | sed -n 's/^PrivateKey: //p')
+    PUB=$(printf '%s\n' "$keys" | sed -n 's/^PublicKey: //p')
     [ -n "$PRIV" ] && [ -n "$PUB" ] || die "生成 REALITY 密钥失败（输出无法解析：$keys）"
   fi
   if [ -z "$SID" ]; then
     SID=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n') || die "生成 short id 失败"
-  fi
-  if [ "$transport" = xhttp ]; then
-    case "$XPATH" in
-      ''|/) XPATH=/$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n') ;;
-    esac
-  else
-    XPATH=""
   fi
 }
 
@@ -1390,12 +1223,10 @@ install_reality_node() {
   ensure_shortcut
   fix_mtu
   tune_socket_buffers
-  local old_mode old_transport conflict detected_endpoint
+  local old_mode conflict detected_endpoint
   old_mode=$(reality_mode)
-  old_transport=$(reality_transport)
   [ -n "${PORT:-}" ] || PORT=$(env_get_from "$REALITY_ENV" REALITY_PORT)
   [ -n "${NAME:-}" ] || NAME=$(env_get_from "$REALITY_ENV" REALITY_NAME)
-  choose_transport "$old_transport"
   choose_mode "$old_mode"
   if [ "$MODE" = domain ]; then
     [ -n "${DOMAIN:-}" ] || DOMAIN=$(reality_endpoint)
@@ -1436,8 +1267,8 @@ install_reality_node() {
   valid_name "$NAME" || die "名称不对：不能含空格和 # / ? 等符号"
   conflict=$(port_conflict "$PORT") || die "$conflict"
   [ "$PORT" -ne "$DECOY_PORT" ] || die "端口 $DECOY_PORT 是伪装站本机端口，换一个端口"
-  progress 5 "准备安装 MX-REALITY（$(transport_label "$TRANSPORT")，$(mode_label "$MODE")）"
-  prepare_install "$MODE" "$TRANSPORT"
+  progress 5 "准备安装 MX-REALITY（$(mode_label "$MODE")）"
+  prepare_install "$MODE"
   if [ "$MODE" = nodomain ]; then
     # 校验工具已装好后再选目标域名，全部本机实测
     choose_target_domain "${REGION:-}" "${TARGET:-}"
@@ -1447,16 +1278,16 @@ install_reality_node() {
     progress 35 "下载伪装站"
     ensure_decoy
   fi
-  progress 55 "下载 $(core_label "$TRANSPORT") 内核"
-  download_core "$TRANSPORT"
-  ensure_credentials "$TRANSPORT"
+  progress 55 "下载 sing-box 内核"
+  download_singbox
+  ensure_credentials
   progress 75 "写入配置"
   if [ "$MODE" = domain ]; then
     pick_cert "$DOMAIN"
   else
     CERT=""; KEY=""
   fi
-  write_reality_env "$MODE" "$ENDPOINT" "$PORT" "$NAME" "$UUID" "$PRIV" "$PUB" "$SID" "$CERT" "$KEY" "$SNI" "$TARGET" "${REGION:-}" "${CDN_TYPE:-Direct}" "$TRANSPORT" "$XPATH"
+  write_reality_env "$MODE" "$ENDPOINT" "$PORT" "$NAME" "$UUID" "$PRIV" "$PUB" "$SID" "$CERT" "$KEY" "$SNI" "$TARGET" "${REGION:-}" "${CDN_TYPE:-Direct}"
   write_reality_config
   write_reality_services
   progress 85 "启动服务"
@@ -1467,15 +1298,15 @@ install_reality_node() {
     progress 95 "重启确认"
     restart_reality_verify || true
   fi
-  cleanup_unused_core "$TRANSPORT"
+  cleanup_old_xray
   progress 98 "收尾"
   finish_install
   progress 100 "MX-REALITY 安装完成"
   echo ""
-  echo "MX-REALITY 安装完成（$(transport_label "$TRANSPORT")，$(core_label "$TRANSPORT") 内核，$(mode_label "$MODE")）。"
+  echo "MX-REALITY 安装完成（$(mode_label "$MODE")）。"
   print_reality_node "  "
   echo ""
-  echo "提醒：云防火墙/安全组放行 TCP $PORT。链接用第三方客户端（Xray/sing-box 等）导入。"
+  echo "提醒：云防火墙/安全组放行 TCP $PORT。"
 }
 
 show_reality_node() {
@@ -1497,15 +1328,12 @@ edit_reality_node() {
   detect_os
   ensure_shortcut
   old_mode=$(reality_mode)
-  local old_transport
-  old_transport=$(reality_transport)
   pt=$(env_get_from "$REALITY_ENV" REALITY_PORT); pt=${pt:-$REALITY_DEFAULT_PORT}
   nm=$(env_get_from "$REALITY_ENV" REALITY_NAME)
   echo "当前节点："
   print_reality_node "  "
   echo "逐项修改，回车保留原值。"
-  MODE=""; TRANSPORT=""
-  choose_transport "$old_transport"
+  MODE=""
   choose_mode "$old_mode"
   if [ "$MODE" = domain ]; then
     DOMAIN=$(reality_endpoint)
@@ -1544,20 +1372,20 @@ edit_reality_node() {
   valid_name "$NAME" || { echo "名称不对，未修改。"; return 0; }
   conflict=$(port_conflict "$PORT") || { echo "$conflict，未修改。"; return 0; }
   [ "$PORT" -ne "$DECOY_PORT" ] || { echo "端口 $DECOY_PORT 是伪装站本机端口，未修改。"; return 0; }
-  prepare_install "$MODE" "$TRANSPORT"
+  prepare_install "$MODE"
   if [ "$MODE" = nodomain ]; then
     choose_target_domain "${REGION:-}" "${TARGET:-}"
   else
     ensure_decoy
   fi
-  download_core "$TRANSPORT"
-  ensure_credentials "$TRANSPORT"
+  download_singbox
+  ensure_credentials
   if [ "$MODE" = domain ]; then
     pick_cert "$DOMAIN"
   else
     CERT=""; KEY=""
   fi
-  write_reality_env "$MODE" "$ENDPOINT" "$PORT" "$NAME" "$UUID" "$PRIV" "$PUB" "$SID" "$CERT" "$KEY" "$SNI" "$TARGET" "${REGION:-}" "${CDN_TYPE:-Direct}" "$TRANSPORT" "$XPATH"
+  write_reality_env "$MODE" "$ENDPOINT" "$PORT" "$NAME" "$UUID" "$PRIV" "$PUB" "$SID" "$CERT" "$KEY" "$SNI" "$TARGET" "${REGION:-}" "${CDN_TYPE:-Direct}"
   write_reality_config
   write_reality_services
   restart_reality_verify || true
@@ -1567,7 +1395,7 @@ edit_reality_node() {
   fi
   restarted=1
   restart_reality_verify || restarted=0
-  cleanup_unused_core "$TRANSPORT"
+  cleanup_old_xray
   finish_install
   echo ""
   if [ "$restarted" = 1 ]; then
@@ -1686,17 +1514,16 @@ net.ipv4.tcp_wmem = 4096 65536 16777216" ]; then
 # 更新（菜单 7 / update 参数）：脚本 + sing-box + decoy
 # 一起更新。有域名方式更新 decoy 伪装站；无域名方式不装/
 # 不启 decoy，只更新脚本与 sing-box 并清掉旧 decoy。
-# uuid/密钥/short id/端口/连接地址/SNI/链接不变。
+# uuid/密钥/short id/端口/连接地址/SNI 不变。
 update_all() {
-  local rc=0 mode transport decoy_ver
+  local rc=0 mode decoy_ver
   if ! reality_installed; then
     echo "MX-REALITY 还没安装，请先选 1 安装，再更新。"
     return 1
   fi
   ensure_shortcut
   mode=$(reality_mode)
-  transport=$(reality_transport)
-  install_deps "$mode" "$transport"
+  install_deps "$mode"
   cleanup_tmp
   make_tmp
   trap 'cleanup_tmp' EXIT
@@ -1708,11 +1535,11 @@ update_all() {
       return 1
     fi
   else
-    echo "无域名方式：不安装 decoy，只更新脚本与 $(core_label "$transport")。"
+    echo "无域名方式：不安装 decoy，只更新脚本与 sing-box。"
   fi
-  echo "正在更新 $(core_label "$transport") 内核（$(transport_label "$transport")）…"
-  download_core "$transport" || rc=1
-  cleanup_unused_core "$transport"
+  echo "正在更新 sing-box 内核…"
+  download_singbox || rc=1
+  migrate_reality_env
   write_reality_config
   write_reality_services
   echo "正在更新脚本…"
@@ -1733,20 +1560,19 @@ update_all() {
   enable_bbr || echo "警告：BBR/缓冲调优未完全成功，节点不受影响。"
   echo "正在重启 MX-REALITY 服务…"
   restart_reality_verify || rc=1
+  cleanup_old_xray
   remove_old_core
   if [ "$mode" = domain ]; then
     decoy_ver=$("$DECOY_BIN" version 2>/dev/null || echo "未知")
     echo "mx-decoy 版本：$decoy_ver"
   fi
-  if [ "$transport" = xhttp ] && [ -x "$XRAY_BIN" ]; then
-    echo "Xray 版本：$("$XRAY_BIN" version 2>/dev/null | head -1)"
-  elif [ -x "$SB_BIN" ]; then
+  if [ -x "$SB_BIN" ]; then
     echo "sing-box 版本：$("$SB_BIN" version 2>/dev/null | head -1)"
   fi
   if [ "$rc" = 0 ]; then
-    echo "更新完成：脚本和内核已是最新，凭据/端口/连接地址/SNI/链接不变。"
+    echo "更新完成：脚本和内核已是最新，凭据/端口/连接地址/SNI 不变。"
   else
-    echo "更新已执行，但有警告，看上面提示；凭据/端口/连接地址/SNI/链接不变。"
+    echo "更新已执行，但有警告，看上面提示；凭据/端口/连接地址/SNI 不变。"
   fi
   cleanup_package_cache
   cleanup_tmp
@@ -1771,10 +1597,10 @@ menu() {
     printf "请选择 [0-7]: "
     read -r choice || exit 0
     case "$choice" in
-      1) ( TRANSPORT="" XPATH="" MODE="" DOMAIN="" ENDPOINT="" REGION="" TARGET="" SNI="" CDN_TYPE="" PORT="" EMAIL="" NAME=""; install_reality_node ) \
+      1) ( MODE="" DOMAIN="" ENDPOINT="" REGION="" TARGET="" SNI="" CDN_TYPE="" PORT="" EMAIL="" NAME=""; install_reality_node ) \
            || echo "安装未完成，看上面错误；改好后重新选 1。" ;;
       2) show_reality_node ;;
-      3) ( TRANSPORT="" XPATH="" MODE="" DOMAIN="" ENDPOINT="" REGION="" TARGET="" SNI="" CDN_TYPE="" PORT="" EMAIL="" NAME=""; edit_reality_node ) || echo "编辑未完成，看上面错误。" ;;
+      3) ( MODE="" DOMAIN="" ENDPOINT="" REGION="" TARGET="" SNI="" CDN_TYPE="" PORT="" EMAIL="" NAME=""; edit_reality_node ) || echo "编辑未完成，看上面错误。" ;;
       4) ( uninstall_reality_node ) || echo "卸载未完成，看上面错误。" ;;
       5) if ( uninstall_full ); then exit 0; fi ;;
       6) ( enable_bbr ) || echo "开启BBR失败，看上面错误。" ;;
@@ -1788,12 +1614,11 @@ menu() {
 usage() {
   echo "用法："
   echo "  bash install-reality.sh       进编号菜单（安装后输入 mx 进菜单）"
-  echo "  bash install-reality.sh [--transport vision|xhttp] --mode domain --domain 域名 [--port 端口] [--email 邮箱] [--name 节点名]"
+  echo "  bash install-reality.sh --mode domain --domain 域名 [--port 端口] [--email 邮箱] [--name 节点名]"
   echo "      有域名：Home Media Center 伪装站"
-  echo "  bash install-reality.sh [--transport vision|xhttp] --mode nodomain [--endpoint 连接地址] [--region SG] [--target 目标域名] [--port 端口] [--name 节点名]"
+  echo "  bash install-reality.sh --mode nodomain [--endpoint 连接地址] [--region SG] [--target 目标域名] [--port 端口] [--name 节点名]"
   echo "      无域名：按地区选择目标域名（严格校验不跳转/TLS 1.3/X25519/H2/SNI 与证书匹配）"
-  echo "      vision=Reality Vision（sing-box，默认）；xhttp=Reality XHTTP（Xray）"
-  echo "  bash install-reality.sh update   更新脚本 + 所选内核 + decoy 并重启服务（凭据/链接不变）"
+  echo "  bash install-reality.sh update   更新脚本 + sing-box + decoy 并重启服务（凭据不变）"
   echo "  bash install-reality.sh uninstall [reality]"
   echo "      reality=卸载节点（保留 mx 命令）；不带参数=全部卸载，连 mx 命令一起删"
   echo "默认端口：MX-REALITY $REALITY_DEFAULT_PORT（TCP，双栈监听，可手填）"
@@ -1814,24 +1639,15 @@ if [ "$ARG_COUNT" -ge 1 ] && [ "$1" = "uninstall" ]; then
 fi
 if [ "$ARG_COUNT" -eq 1 ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then usage; exit 0; fi
 
-PROTO=reality TRANSPORT="" XPATH="" MODE="" DOMAIN="" ENDPOINT="" REGION="" TARGET="" SNI="" CDN_TYPE="" PORT="" EMAIL="" NAME=""
+PROTO=reality MODE="" DOMAIN="" ENDPOINT="" REGION="" TARGET="" SNI="" CDN_TYPE="" PORT="" EMAIL="" NAME=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --user|--pass)
       die "$1 不用填：MX-REALITY 凭据是自动生成的 uuid/密钥/short id，重装沿用" ;;
-    --proto|--transport|--path|--mode|--domain|--endpoint|--region|--target|--sni|--dest|--port|--email|--name)
+    --proto|--mode|--domain|--endpoint|--region|--target|--sni|--dest|--port|--email|--name)
       [ $# -ge 2 ] || die "参数 $1 缺少值"
       case "$1" in
         --proto) PROTO=$2 ;;
-        --transport)
-          case "$2" in
-            vision|Vision|1) TRANSPORT=vision ;;
-            xhttp|XHTTP|2) TRANSPORT=xhttp ;;
-            *) die "协议不对：$2（vision=Reality Vision，xhttp=Reality XHTTP）" ;;
-          esac ;;
-        --path)
-          case "$2" in /*) XPATH=$2 ;; *) die "路径不对：$2（须以 / 开头）" ;; esac
-          case "$XPATH" in *[!A-Za-z0-9/_.-]*) die "路径不对：$2（只允许字母数字 / _ . -）" ;; esac ;;
         --mode)
           case "$2" in
             domain|有域名|1) MODE=domain ;;
