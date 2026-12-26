@@ -99,17 +99,24 @@ func setExitIP(ip string) {
 }
 
 // localPublicIP 本机网卡上的公网地址（无 NAT 时即出口 IP）。
+// IPv4 优先，纯 IPv6 机器回退 v6 探测（dial udp4 在无 v4
+// 路由时直接失败，不能就此判定没有出口 IP）。
 func localPublicIP() string {
-	conn, err := net.Dial("udp", "8.8.8.8:80")
-	if err != nil {
-		return ""
+	for _, probe := range []struct{ network, addr string }{
+		{"udp4", "8.8.8.8:80"},
+		{"udp6", "[2001:4860:4860::8888]:80"},
+	} {
+		conn, err := net.Dial(probe.network, probe.addr)
+		if err != nil {
+			continue
+		}
+		addr, ok := conn.LocalAddr().(*net.UDPAddr)
+		conn.Close()
+		if ok && ipAllowed(addr.IP) {
+			return addr.IP.String()
+		}
 	}
-	defer conn.Close()
-	addr, ok := conn.LocalAddr().(*net.UDPAddr)
-	if !ok || !ipAllowed(addr.IP) {
-		return ""
-	}
-	return addr.IP.String()
+	return ""
 }
 
 func refreshExitIP() {
@@ -117,7 +124,14 @@ func refreshExitIP() {
 		return
 	}
 	client := &http.Client{Timeout: 5 * time.Second}
-	for _, url := range []string{"https://api.ipify.org", "https://api64.ipify.org"} {
+	// 纯 IPv6 出口先问 api64（双栈回显）：api.ipify.org 只有
+	// A 记录，无 v4 路由时白等一次超时。常态保持 v4 在前，
+	// 出口 IP 显示口径不变。
+	urls := []string{"https://api.ipify.org", "https://api64.ipify.org"}
+	if preferIPv6() {
+		urls[0], urls[1] = urls[1], urls[0]
+	}
+	for _, url := range urls {
 		resp, err := client.Get(url)
 		if err != nil {
 			continue
@@ -450,7 +464,82 @@ func ipAllowed(ip net.IP) bool {
 	return true
 }
 
-// 解析并校验目标，返回可拨号的 IP 列表（拨校验过的 IP，防 DNS rebinding）
+// sortIPv4First 把 IPv4 稳定排到 IPv6 前面（同族保持 DNS
+// 原序）。节点机常无 IPv6 出口，而 muse.ai 等站 DNS 把
+// AAAA 排在前面：按原序拨号会先撞 v6 黑洞、每条卡满拨号
+// 超时才轮到 v4，客户端早已超时（IPv6/QUIC 黑洞根因）。
+// v4 在前 + dialTargetCtx 的 Happy Eyeballs 快速试，v6 只
+// 作 v4 全失败时的兜底；有 v6 出口的机器也不受影响
+// （v4 本来就能通）。
+func sortIPv4First(ips []net.IP) []net.IP {
+	out := make([]net.IP, 0, len(ips))
+	for _, ip := range ips {
+		if ip.To4() != nil {
+			out = append(out, ip)
+		}
+	}
+	for _, ip := range ips {
+		if ip.To4() == nil {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
+// sortByEgress 按出口族排序：常态 IPv4 在前（sortIPv4First）；
+// 纯 IPv6 出口时 IPv6 在前，否则拨号先撞一串拨不通的 A
+// 记录。族内保持 DNS 原序。
+func sortByEgress(ips []net.IP) []net.IP {
+	if !preferIPv6() {
+		return sortIPv4First(ips)
+	}
+	out := make([]net.IP, 0, len(ips))
+	for _, ip := range ips {
+		if ip.To4() == nil {
+			out = append(out, ip)
+		}
+	}
+	for _, ip := range ips {
+		if ip.To4() != nil {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
+// pickUDPIP 从解析结果里挑 UDP 目标：优先出口族的第一个
+// （常态 IPv4、纯 IPv6 出口时 IPv6），没有才用另一族。
+// UDP 无连接、无重试语义，取到无出口的地址就是整条
+// QUIC/游戏流量黑洞（回包永远不来），不能无脑取 ips[0]。
+func pickUDPIP(ips []net.IP) net.IP {
+	want4 := !preferIPv6()
+	for _, ip := range ips {
+		if (ip.To4() != nil) == want4 {
+			return ip
+		}
+	}
+	if len(ips) > 0 {
+		return ips[0]
+	}
+	return nil
+}
+
+// filterAllowed 只留通过私网/保留段校验的 IP。缓存存原始
+// 结果、校验每次现做，缓存不绕过校验（见 resolve.go）。
+func filterAllowed(ips []net.IP) []net.IP {
+	var allowed []net.IP
+	for _, ip := range ips {
+		if ipAllowed(ip) {
+			allowed = append(allowed, ip)
+		}
+	}
+	return allowed
+}
+
+// 解析并校验目标，返回可拨号的 IP 列表（拨校验过的 IP，防
+// DNS rebinding）。解析走全局缓存（TCP/UDP 共享、singleflight
+// 合并、按出口族优先不等另一族、总超时 3s，见 resolve.go）；
+// 结果已是单族，sortByEgress 仅作兜底保序。
 func resolveTargetCtx(ctx context.Context, host string) ([]net.IP, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		if !ipAllowed(ip) {
@@ -458,21 +547,15 @@ func resolveTargetCtx(ctx context.Context, host string) ([]net.IP, error) {
 		}
 		return []net.IP{ip}, nil
 	}
-	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+	ips, err := currentDNS().resolve(ctx, host)
 	if err != nil {
 		return nil, err
 	}
-	var allowed []net.IP
-	for _, ip := range ips {
-		if !ipAllowed(ip) {
-			continue
-		}
-		allowed = append(allowed, ip)
-	}
+	allowed := filterAllowed(ips)
 	if len(allowed) == 0 {
 		return nil, fmt.Errorf("no allowed ip for %s", host)
 	}
-	return allowed, nil
+	return sortByEgress(allowed), nil
 }
 
 func dialTarget(host, port string) (net.Conn, error) {
@@ -522,19 +605,35 @@ func dialTargetCtx(ctx context.Context, host, port string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := net.Dialer{Timeout: 10 * time.Second}
-	var lastErr error
-	for _, ip := range ips {
-		conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), strconv.Itoa(portNum)))
-		if err == nil {
-			return conn, nil
-		}
-		lastErr = err
-		if ctx.Err() != nil {
-			break // caller gave up; don't burn 10s per remaining IP
-		}
+	conn, err := dialIPsHappyEyeballs(ctx, ips, portNum)
+	if err == nil || net.ParseIP(host) != nil {
+		return conn, err
 	}
-	return nil, lastErr
+	// 跨族回退：优先族全拨不通（如有 v4 路由但出口实际
+	// 不通、或纯 v6 机器上缓存里还是旧的 A 记录）时现查
+	// 另一族再拨一遍。只在全失败后触发，正常路径零额外
+	// 解析；另一族也无地址/拨不通则回原错误。
+	want4 := ips[0].To4() == nil // 首选是 v6 就回退 v4，反之亦然
+	alt, altErr := currentDNS().resolveFamily(ctx, host, want4)
+	if altErr != nil {
+		return nil, err
+	}
+	if alt = filterAllowed(alt); len(alt) == 0 {
+		return nil, err
+	}
+	if conn, altErr := dialIPsHappyEyeballs(ctx, alt, portNum); altErr == nil {
+		return conn, nil
+	}
+	return nil, err
+}
+
+// dialIPsHappyEyeballs 按序（resolveTargetCtx 已 IPv4 优先）
+// 错峰拨 ips，总时限 10 秒。错峰规则（第 2 条 250ms、第 3
+// 条起同族 1s、失败立即触发、并行上限 3、IP 去重）见
+// resolve.go 的 dialHappyEyeballs。
+func dialIPsHappyEyeballs(ctx context.Context, ips []net.IP, portNum int) (net.Conn, error) {
+	return dialHappyEyeballs(ctx, ips, portNum, 10*time.Second,
+		dialTCPAttempt(10*time.Second), defaultHappyEyeballs)
 }
 
 // ---------- 伪装网站：Home Media Center 登录页 ----------
@@ -646,15 +745,16 @@ func tuneTCPConn(c net.Conn) {
 	}
 }
 
-// relayBufPool 复用转发缓冲：io.Copy 每次分配 32KiB，隧道/流
-// 数量多时是主要分配来源。
+// relayBufPool 复用转发缓冲。64KiB 上限与 bulkWriter 的
+// gameFrameMax 对齐：一块读入对应一帧 yamux 写出，256KiB
+// 大块会变成单帧队头阻塞同 carrier 的其它流。
 // classicGameGate 是 classic CONNECT/POST /udp 共用的游戏
 // 优先 gate（无会话概念时用全局，槽位放宽防多客户端互堵）。
-var classicGameGate = newGameGateSlots(16)
+var classicGameGate = newGameGateSlots(32)
 
 var relayBufPool = sync.Pool{
 	New: func() any {
-		b := make([]byte, 32*1024)
+		b := make([]byte, 64*1024)
 		return &b
 	},
 }
@@ -814,30 +914,33 @@ var httpNode = &httputil.ReverseProxy{
 // 限制（防放大/滥用，超限直接丢包，符合 UDP 语义）：
 //   - 每通道 session 上限 256，session 空闲 120s 清理；
 //   - 通道 300s 无任何帧（含 keepalive）断开，客户端应定期发 keepalive；
-//   - 令牌桶限速（包数+字节，双向分别计）：每通道 5000 包/s、16 MiB/s，
-//     每 session 2000 包/s、8 MiB/s，突发包数为 1 秒量、字节为速率的 1/4
+//   - 令牌桶限速（包数+字节，双向分别计）：每通道 50000 包/s、64 MiB/s，
+//     每 session 20000 包/s、32 MiB/s，突发包数为 1 秒量、字节为速率的 1/4
+//     （旧值 5000/16MiB、2000/8MiB 会把视频类 UDP 流量限死：
+//     8MiB/s≈64Mbps 且 2000pps 先到顶，现放宽 10x/4x 仍防放大滥用）；
 //     （游戏加入突发常瞬间上千包，旧包数突发 1/5 会把加入回包丢掉）；
 //   - 目标校验与 TCP 一致：私有/保留 IP 拒绝（域名先解析再校验、
-//     发往校验过的 IP，防 rebinding，结果缓存 60s），端口 25 拒绝、53 允许；
+//     发往校验过的 IP，防 rebinding；解析走与 TCP 共享的全局
+//     缓存，未命中丢首包后台解析、帧循环不等 DNS），端口 25
+//     拒绝、53 允许；
 //   - 通道计入单账号并发连接上限（与 CONNECT 共用信号量）。
 var (
 	udpMaxSessions    = 256
 	udpSessionIdle    = 300 * time.Second
 	udpChannelIdle    = 300 * time.Second
-	udpChanPPS        = 5000.0
-	udpChanBytesPS    = 16 << 20
-	udpSessionPPS     = 2000.0
-	udpSessionBytesPS = 8 << 20
+	udpChanPPS        = 50000.0
+	udpChanBytesPS    = 64 << 20
+	udpSessionPPS     = 20000.0
+	udpSessionBytesPS = 32 << 20
 )
 
 // session 的 UDP socket 工厂（变量形式便于测试注入假 PacketConn；
 // 沙箱环境 sendto 被 seccomp 拦截，本地测试无法用真实 UDP socket）
 var udpListenPacket = func() (net.PacketConn, error) {
-	conn, err := net.ListenPacket("udp", ":0")
-	if err != nil {
-		// 无 IPv6 的机器退回 udp4（v6 目标将发不出去，丢包）
-		conn, err = net.ListenPacket("udp4", ":0")
-	}
+	// 双栈 socket：同一 session 既能发 v4 目标也能发 v6
+	// 目标（纯 IPv6 机器上目标多为 v6）；无 v6 的机器由
+	// listenPacketUDP 回退 udp4（v6 目标发不出去，丢包）。
+	conn, err := listenPacketUDP(":0")
 	if err == nil {
 		// 游戏加入突发回包会溢出默认接收缓冲，未被泵读到的包
 		// 直接丢弃，游戏表现为断线。
@@ -895,15 +998,34 @@ type udpSession struct {
 	id         uint32
 	conn       net.PacketConn
 	lastActive atomic.Int64 // unix nano
-	inLimit    *udpLimiter  // 客户端→目标
-	outLimit   *udpLimiter  // 目标→客户端
+	// lastSmall: last small-packet (<=600B, game/voice)
+	// activity either direction. Channel keepalive only
+	// preserves these sessions past idle reap, so a game
+	// lobby idle keeps its server socket/NAT source port
+	// while pure video/DNS sessions still reap.
+	lastSmall atomic.Int64 // unix nano, 0 = never
+	closed    atomic.Bool  // set before conn.Close (pump exit)
+	inLimit   *udpLimiter  // 客户端→目标
+	outLimit  *udpLimiter  // 目标→客户端
 }
 
 func (s *udpSession) touch() { s.lastActive.Store(time.Now().UnixNano()) }
 
-type udpDNSEntry struct {
-	ips    []net.IP
-	expiry time.Time
+// notePacket records activity; small packets also mark the
+// session as game-like for keepalive preservation.
+func (s *udpSession) notePacket(n int) {
+	now := time.Now().UnixNano()
+	s.lastActive.Store(now)
+	if n <= gameSmallUDP {
+		s.lastSmall.Store(now)
+	}
+}
+
+func (s *udpSession) closeConn() {
+	s.closed.Store(true)
+	if s.conn != nil {
+		s.conn.Close()
+	}
 }
 
 // udpFrameConn 是 UDP 帧通道的客户端侧连接：/udp 的 TLS 连接、/evo 的
@@ -923,20 +1045,24 @@ type udpChannel struct {
 	// 不关通道。
 	sendFrame func(frame []byte) error
 	writeMu   sync.Mutex
-	// outQ decouples pumpReplies from the (possibly blocked)
-	// client write: replies queue here (bounded, drop-oldest)
+	// Reply lanes decouple pumpReplies from the (possibly
+	// blocked) client write: replies queue here (bounded)
 	// so one stalled frame write cannot stop the socket pump
-	// and overflow the kernel receive buffer. A single writer
-	// goroutine (frameWriterLoop) drains it in order.
-	outQ      chan []byte
-	outQueued atomic.Int64 // bytes currently in outQ
+	// and overflow the kernel receive buffer. Small frames
+	// (payload <=600B, game/voice) jump queued large frames
+	// (video QUIC); when full, the oldest large frame drops
+	// first and small frames are only dropped for newer
+	// small frames — video bursts cannot evict game replies.
+	// A single writer goroutine (frameWriterLoop) drains.
+	smallQ    chan []byte
+	largeQ    chan []byte
+	outQueued atomic.Int64 // bytes currently queued
 	mu        sync.Mutex
 	sessions  map[uint32]*udpSession
 	closed    bool
 	done      chan struct{} // closed by close(); wakes reapLoop promptly
 	inLimit   *udpLimiter
 	outLimit  *udpLimiter
-	dnsCache  map[string]udpDNSEntry
 }
 
 func (c *udpChannel) close() {
@@ -953,23 +1079,14 @@ func (c *udpChannel) close() {
 	c.sessions = map[uint32]*udpSession{}
 	c.mu.Unlock()
 	for _, s := range sessions {
-		s.conn.Close()
+		s.closeConn()
 	}
 	if c.client != nil {
 		c.client.Close()
 	}
 }
 
-// udpFrameBufPool 复用组帧缓冲（每回包一帧，Write/SendDatagram
-// 都是同步拷贝语义，用完即可归还）。
-var udpFrameBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 0, 2048)
-		return &b
-	},
-}
-
-// 组帧写回客户端；写失败则关通道
+// 组帧写回客户端（直接组进独占缓冲入队，不再池缓冲+拷贝两遍）
 func (c *udpChannel) writeFrame(sid uint32, src *net.UDPAddr, payload []byte) {
 	ip := src.IP
 	addrType := byte(4)
@@ -981,16 +1098,7 @@ func (c *udpChannel) writeFrame(sid uint32, src *net.UDPAddr, payload []byte) {
 	if addr == nil {
 		return
 	}
-	bp := udpFrameBufPool.Get().(*[]byte)
-	frame := (*bp)[:0]
-	if cap(frame) < 4+1+len(addr)+2+2+len(payload) {
-		frame = make([]byte, 0, 4+1+len(addr)+2+2+len(payload))
-	}
-	frame = frame[:4+1+len(addr)+2+2+len(payload)]
-	defer func() {
-		*bp = frame[:0]
-		udpFrameBufPool.Put(bp)
-	}()
+	frame := make([]byte, 4+1+len(addr)+2+2+len(payload))
 	binary.BigEndian.PutUint32(frame[0:4], sid)
 	frame[4] = addrType
 	copy(frame[5:], addr)
@@ -998,81 +1106,223 @@ func (c *udpChannel) writeFrame(sid uint32, src *net.UDPAddr, payload []byte) {
 	binary.BigEndian.PutUint16(frame[off:off+2], uint16(src.Port))
 	binary.BigEndian.PutUint16(frame[off+2:off+4], uint16(len(payload)))
 	copy(frame[off+4:], payload)
-
 	// Hand off to the writer goroutine; never block the pump
-	// on a stalled client write (see outQ).
-	owned := append([]byte{}, frame...)
-	c.enqueueFrame(owned)
+	// on a stalled client write (see reply lanes).
+	c.enqueueFrame(frame)
 }
 
-// udpOutQueueFrames/Bytes bound the reply queue. Game replies
-// are stale within a second, so when full the oldest queued
-// frame is dropped for the newest (RakNet retransmits), rather
-// than blocking the socket pump and losing fresh packets in
-// the kernel buffer.
+// Reply queue bounds: per-lane frame caps plus a shared
+// byte cap. Game replies are stale within a second, so
+// when full the oldest large frame drops first (then, for
+// an incoming small frame only, the oldest small), rather
+// than blocking the socket pump and losing fresh packets
+// in the kernel buffer. Incoming large frames never evict
+// queued small game replies.
 const (
-	udpOutQueueFrames = 1024
+	udpOutSmallFrames = 2048
+	udpOutLargeFrames = 2048
 	udpOutQueueBytes  = 8 << 20
+	udpSmallRunMax    = 16 // anti-starvation for the large lane
 )
+
+// udpFramePayloadLen returns the payload length of one
+// encoded reply frame, or the frame length if unparseable.
+func udpFramePayloadLen(frame []byte) int {
+	return len(frame) - udpFrameHeaderLen(frame)
+}
+
+func udpFrameHeaderLen(frame []byte) int {
+	if len(frame) < 5 {
+		return len(frame)
+	}
+	off := 5
+	switch frame[4] {
+	case 0:
+	case 1:
+		off += 4
+	case 4:
+		off += 16
+	case 3:
+		if len(frame) < 6 {
+			return len(frame)
+		}
+		off += 1 + int(frame[5])
+	default:
+		return len(frame)
+	}
+	if len(frame) < off+4 {
+		return len(frame)
+	}
+	return off + 4
+}
 
 func (c *udpChannel) enqueueFrame(frame []byte) {
 	if len(frame) > udpOutQueueBytes {
 		return
 	}
+	small := udpFramePayloadLen(frame) <= gameSmallUDP
+	lane := c.largeQ
+	if small {
+		lane = c.smallQ
+	}
 	for {
 		if c.outQueued.Load()+int64(len(frame)) <= udpOutQueueBytes {
 			select {
-			case c.outQ <- frame:
+			case lane <- frame:
 				c.outQueued.Add(int64(len(frame)))
 				return
 			default:
 			}
 		}
-		// Full (frames or bytes): drop the oldest queued frame.
+		// Full (lane frames or shared bytes): drop the
+		// oldest large frame first.
 		select {
-		case old := <-c.outQ:
+		case old := <-c.largeQ:
 			c.outQueued.Add(-int64(len(old)))
+			continue
 		default:
-			return // raced with the writer draining; drop incoming
 		}
+		if small {
+			// No large to sacrifice: drop oldest small
+			// for the fresh game reply.
+			select {
+			case old := <-c.smallQ:
+				c.outQueued.Add(-int64(len(old)))
+				continue
+			default:
+			}
+		}
+		return // raced with writer draining, or large frame
+		// facing a queue of small game replies: drop incoming
 	}
 }
 
 // frameWriterLoop is the only writer of reply frames to the
-// client, so frames never interleave on the stream.
+// client, so frames never interleave on the stream. Small
+// lane first; a waiting large frame goes after
+// udpSmallRunMax small frames in a row (no video starvation).
 func (c *udpChannel) frameWriterLoop() {
-	for {
+	var pendingLarge []byte
+	smallRun := 0
+	take := func() ([]byte, bool) {
+		if pendingLarge != nil && smallRun >= udpSmallRunMax {
+			f := pendingLarge
+			pendingLarge, smallRun = nil, 0
+			return f, true
+		}
 		select {
-		case <-c.done:
-			return
+		case f := <-c.smallQ:
+			c.outQueued.Add(-int64(len(f)))
+			smallRun++
+			return f, true
 		default:
 		}
-		select {
-		case <-c.done:
-			return
-		case frame := <-c.outQ:
-			c.outQueued.Add(-int64(len(frame)))
-			c.writeQueuedFrame(frame)
+		if pendingLarge != nil {
+			f := pendingLarge
+			pendingLarge, smallRun = nil, 0
+			return f, true
 		}
+		select {
+		case f := <-c.largeQ:
+			c.outQueued.Add(-int64(len(f)))
+			if smallRun < udpSmallRunMax {
+				select {
+				case small := <-c.smallQ:
+					c.outQueued.Add(-int64(len(small)))
+					pendingLarge = f
+					smallRun++
+					return small, true
+				default:
+				}
+			}
+			smallRun = 0
+			return f, true
+		default:
+		}
+		return nil, false
+	}
+	for {
+		frame, ok := take()
+		if !ok {
+			select {
+			case <-c.done:
+				return
+			case frame = <-c.smallQ:
+				c.outQueued.Add(-int64(len(frame)))
+				smallRun++
+			case frame = <-c.largeQ:
+				c.outQueued.Add(-int64(len(frame)))
+				if smallRun < udpSmallRunMax {
+					select {
+					case small := <-c.smallQ:
+						c.outQueued.Add(-int64(len(small)))
+						pendingLarge = frame
+						frame = small
+						smallRun++
+					default:
+						smallRun = 0
+					}
+				} else {
+					smallRun = 0
+				}
+			}
+		}
+		frames := [][]byte{frame}
+		if c.sendFrame == nil {
+			// Stream channel: coalesce queued frames
+			// into one Write (up to 64KiB) instead of
+			// a Write per datagram, in priority order.
+			// Datagram channels (sendFrame) keep one
+			// frame per datagram.
+			total := len(frame)
+			for total < udpBatchMax {
+				next, ok := take()
+				if !ok {
+					break
+				}
+				frames = append(frames, next)
+				total += len(next)
+			}
+		}
+		c.writeQueuedFrames(frames)
 	}
 }
 
-func (c *udpChannel) writeQueuedFrame(frame []byte) {
-	c.game.udpStart()
-	defer c.game.udpEnd()
+// udpBatchMax bounds one coalesced Write of queued frames.
+const udpBatchMax = 64 << 10
+
+func (c *udpChannel) writeQueuedFrames(frames [][]byte) {
+	for _, frame := range frames {
+		c.game.udpStart(len(frame))
+	}
+	defer func() {
+		for range frames {
+			c.game.udpEnd()
+		}
+	}()
 	if c.sendFrame != nil {
-		c.sendFrame(frame) // 失败丢包（datagram 语义），不关通道
+		for _, frame := range frames {
+			c.sendFrame(frame) // 失败丢包（datagram 语义），不关通道
+		}
 		return
+	}
+	var batch []byte
+	if len(frames) == 1 {
+		batch = frames[0]
+	} else {
+		for _, frame := range frames {
+			batch = append(batch, frame...)
+		}
 	}
 	// No write deadline: a reply write stalled by flow
 	// control (bulk download on the same QUIC connection)
-	// must not kill the channel — the bounded outQ drops
+	// must not kill the channel — the bounded reply lanes drop
 	// oldest frames meanwhile, and a dead client surfaces
 	// via the read side closing the channel, which unblocks
 	// this write. A deadline here closed the channel inside
 	// a minute of game join (new source port, game dropped).
 	c.writeMu.Lock()
-	_, err := c.client.Write(frame)
+	_, err := c.client.Write(batch)
 	c.writeMu.Unlock()
 	if err != nil {
 		c.close()
@@ -1085,13 +1335,23 @@ func (c *udpChannel) pumpReplies(s *udpSession) {
 	for {
 		n, srcAddr, err := s.conn.ReadFrom(buf)
 		if err != nil {
-			return
+			// Single-packet socket errors (ICMP port
+			// unreachable surfacing on ReadFrom) must
+			// not kill the session pump: replies would
+			// silently stop while the socket stays
+			// open. Only exit when the session/channel
+			// closed the socket.
+			if s.closed.Load() {
+				return
+			}
+			time.Sleep(5 * time.Millisecond) // no busy spin
+			continue
 		}
 		src, ok := srcAddr.(*net.UDPAddr)
 		if !ok {
 			continue
 		}
-		s.touch()
+		s.notePacket(n)
 		// 回包来源也要过目标校验（防内网主机伪造/误发把流量灌回客户端）；
 		// 先校验再扣限速额度，非法来源不该吃掉正常流量配额。
 		if !ipAllowed(src.IP) {
@@ -1164,49 +1424,41 @@ func resolveUDPIP(ip net.IP) (net.IP, error) {
 	return ip, nil
 }
 
-// 域名目标：解析+校验（缓存 60s），返回校验过的 IP；IP 目标直接校验
+// resolveUDP 同步解析域名目标并校验，返回校验过的 IP
+// （IPv4 优先）。解析走全局缓存，与 TCP 共享。帧循环不走
+// 这里（会堵），走 tryResolveUDP；本函数供测试与同步场景。
 func (c *udpChannel) resolveUDP(host string) (net.IP, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		return resolveUDPIP(ip)
 	}
-	now := time.Now()
-	c.mu.Lock()
-	if e, ok := c.dnsCache[host]; ok && now.Before(e.expiry) {
-		c.mu.Unlock()
-		if len(e.ips) == 0 {
-			return nil, fmt.Errorf("cached resolve failure for %s", host)
-		}
-		return e.ips[0], nil
-	}
-	c.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	ips, err := resolveTargetCtx(ctx, host)
-	cancel()
+	ips, err := resolveTargetCtx(context.Background(), host)
 	if err != nil {
-		// 失败也缓存 10s，防止坏域名帧反复堵住通道读循环
-		c.mu.Lock()
-		if len(c.dnsCache) < 256 {
-			c.dnsCache[host] = udpDNSEntry{expiry: now.Add(10 * time.Second)}
-		}
-		c.mu.Unlock()
 		return nil, err
 	}
-	c.mu.Lock()
-	if len(c.dnsCache) >= 256 {
-		// 先清过期项；旧逻辑直接整表清空，缓存一满就全部
-		// 重新解析。清完还满才整表重置（域名确实太多）。
-		for k, e := range c.dnsCache {
-			if now.After(e.expiry) {
-				delete(c.dnsCache, k)
-			}
-		}
-		if len(c.dnsCache) >= 256 {
-			c.dnsCache = map[string]udpDNSEntry{}
-		}
+	return pickUDPIP(ips), nil // IPv4 优先，勿取 ips[0]（可能是无出口的 v6）
+}
+
+// tryResolveUDP 是帧循环用的非阻塞解析：全局缓存命中才
+// 返回 IP 发包；未命中触发后台解析并返回 ok=false，调用方
+// 丢弃这一包（UDP 语义，QUIC/游戏/DNS 都会重传，后续包
+// 命中缓存即通）。旧版在帧循环里同步解析，新域名首包能把
+// 整条通道（含游戏帧）堵上数秒。负缓存命中同样丢包且不
+// 重复触发解析。校验现做：缓存里全是被拦 IP 时丢包。
+func (c *udpChannel) tryResolveUDP(host string) (ip net.IP, ok bool) {
+	if parsed := net.ParseIP(host); parsed != nil {
+		ip, err := resolveUDPIP(parsed)
+		return ip, err == nil
 	}
-	c.dnsCache[host] = udpDNSEntry{ips: ips, expiry: now.Add(60 * time.Second)}
-	c.mu.Unlock()
-	return ips[0], nil
+	// Fast path: every UDP packet to a domain target lands
+	// here, so no IP-list clone / filter allocation per
+	// packet — peekUDPIP picks the first allowed IPv4
+	// (else first allowed) straight from the cache entry.
+	ip, hit, ok := currentDNS().peekUDPIP(host)
+	if !hit {
+		currentDNS().resolveAsync(host)
+		return nil, false
+	}
+	return ip, ok
 }
 
 // 空闲 session 清理
@@ -1244,10 +1496,10 @@ func newUDPChannel(client udpFrameConn) *udpChannel {
 		client:   client,
 		sessions: map[uint32]*udpSession{},
 		done:     make(chan struct{}),
-		outQ:     make(chan []byte, udpOutQueueFrames),
+		smallQ:   make(chan []byte, udpOutSmallFrames),
+		largeQ:   make(chan []byte, udpOutLargeFrames),
 		inLimit:  newUDPLimiter(udpChanPPS, udpChanBytesPS),
 		outLimit: newUDPLimiter(udpChanPPS, udpChanBytesPS),
-		dnsCache: map[string]udpDNSEntry{},
 	}
 	go ch.frameWriterLoop()
 	return ch
@@ -1442,11 +1694,17 @@ func (ch *udpChannel) dispatchFrame(sid uint32, host string, port uint16, payloa
 // （host 留空），免去字符串往返。
 func (ch *udpChannel) dispatchFrameTarget(sid uint32, host string, targetIP net.IP, port uint16, payload []byte) {
 	if sid == 0 {
-		// keepalive: touch all sessions so idle game flows keep
-		// their server socket / NAT source port.
+		// keepalive: preserve game-like sessions (small
+		// packets seen) past idle reap so an idle game
+		// lobby keeps its server socket / NAT source
+		// port. Pure large-packet sessions (video/DNS)
+		// still reap at udpSessionIdle instead of living
+		// forever under channel keepalives.
 		ch.mu.Lock()
 		for _, sess := range ch.sessions {
-			sess.touch()
+			if sess.lastSmall.Load() != 0 {
+				sess.touch()
+			}
 		}
 		ch.mu.Unlock()
 		return
@@ -1457,28 +1715,42 @@ func (ch *udpChannel) dispatchFrameTarget(sid uint32, host string, targetIP net.
 	if port == 0 || port == 25 {
 		return // 端口 0 无效；25 禁（与 TCP 一致）；53 允许
 	}
-	if !ch.inLimit.allow(len(payload)) {
-		return
+	// Validate/resolve BEFORE limiter and session creation:
+	// private-IP frames and DNS-miss first packets must not
+	// consume rate tokens, and must not create a session
+	// socket that then sits idle until reap.
+	var ip net.IP
+	if targetIP != nil {
+		var err error
+		ip, err = resolveUDPIP(targetIP)
+		if err != nil {
+			return // 私有/保留 IP：丢包
+		}
+	} else {
+		var ok bool
+		ip, ok = ch.tryResolveUDP(host)
+		if !ok {
+			// 缓存未命中（已触发后台解析，丢首包）/负缓存/
+			// 解析到被拦 IP：丢包，帧循环不等 DNS。
+			return
+		}
 	}
 	sess := ch.getSession(sid)
 	if sess == nil {
 		return // session 数超上限或建 socket 失败：丢包
 	}
+	// Session limiter first: a session over its own limit
+	// must not burn channel tokens other sessions need.
 	if !sess.inLimit.allow(len(payload)) {
 		return
 	}
-	var ip net.IP
-	var err error
-	if targetIP != nil {
-		ip, err = resolveUDPIP(targetIP)
-	} else {
-		ip, err = ch.resolveUDP(host)
+	if !ch.inLimit.allow(len(payload)) {
+		return
 	}
-	if err != nil {
-		return // 私有/保留 IP、域名解析到私有 IP：丢包
-	}
-	sess.touch()
-	ch.game.noteUDP() // 游戏包到达：大下载让路（回包登记之外再记一笔）
+	sess.notePacket(len(payload))
+	ch.game.noteUDP(len(payload)) // 游戏包到达：大下载让路（回包登记之外再记一笔）
+	// WriteTo error drops this packet only (UDP semantics);
+	// it never closes the session/channel.
 	sess.conn.WriteTo(payload, &net.UDPAddr{IP: ip, Port: int(port)})
 }
 
@@ -1699,7 +1971,7 @@ func (c *certReloader) getCertificate(*tls.ClientHelloInfo) (*tls.Certificate, e
 	return next.cert, nil
 }
 
-// Run 是 mx-core https 子命令入口（旧 px-node-server 无子命令同样进这里）。
+// Run 是 mx-core https 子命令入口（MX-HTTPS 协议）（旧 px-node-server 无子命令同样进这里）。
 func Run(args []string) {
 	fs.Parse(args)
 	nodeUser = os.Getenv("NODE_USER")
@@ -1754,15 +2026,21 @@ func Run(args []string) {
 				IdleTimeout:       120 * time.Second,
 			}
 			log.Printf("plain http (decoy/acme) listening on %s", *httpListenAddr)
-			if err := plain.ListenAndServe(); err != nil {
+			ln, err := listenTCP(*httpListenAddr)
+			if err == nil {
+				err = plain.Serve(ln)
+			}
+			if err != nil {
 				log.Printf("plain http server stopped: %v", err)
 			}
 		}()
 	}
-	log.Printf("https node listening on %s", *listenAddr)
-	ln, err := tls.Listen("tcp", *listenAddr, tlsCfg)
+	log.Printf("MX-HTTPS node listening on %s", *listenAddr)
+	// 双栈监听：一张 [::] socket 同时收 IPv4/IPv6 客户端
+	// （纯 IPv6 机器靠 v6、双栈机器两族都通，见 dualstack.go）。
+	rawLn, err := listenTCP(*listenAddr)
 	if err != nil {
 		log.Fatal(err)
 	}
-	log.Fatal(srv.Serve(ln))
+	log.Fatal(srv.Serve(tls.NewListener(rawLn, tlsCfg)))
 }

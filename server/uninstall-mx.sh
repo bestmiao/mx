@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# MX 卸载脚本：HTTPS + SS 节点全部卸载干净，并清理旧版协议服务残留（旧协议已移除，仅清理）。
+# MX 卸载脚本：MX-HTTPS 节点全部卸载干净，并清理旧 SS 等已移除协议的服务残留（仅清理）。
 # 一键运行：
 #   bash <(curl -fsSL https://raw.githubusercontent.com/bestmiao/mx/main/server/uninstall-mx.sh 2>/dev/null || wget -qO- https://raw.githubusercontent.com/bestmiao/mx/main/server/uninstall-mx.sh)
 # 跳过确认：加参数 -y（或环境变量 MX_UNINSTALL_YES=1）
 #
 # 清理范围（只动 MX 自己装的东西，用户其他文件/服务不动）：
-#   服务 px-node（HTTPS）与 mx-ss（SS，systemd + OpenRC）；
-#   旧版协议已移除，其残留服务 mx-vless / vlessplus / ssplus 与
-#   对应二进制、vless.env 配置一并清理（仅清理）
+#   服务 px-node（MX-HTTPS，systemd + OpenRC）；
+#   旧版协议已移除，其残留服务 mx-ss / ssplus / mx-vless /
+#   vlessplus 与对应二进制、ss.env / vless.env 配置一并清理
 #   二进制、配置目录 /usr/local/etc/px-node、mx/px/mxpx 命令
 #   共享域名证书（只删节点域名那张）、ACME webroot、Alpine certbot 续期 cron 行
 #   MTU 配置与 dhcpcd interface_mtu 还原、BBR 配置（内容与脚本写入一致才删）
@@ -15,7 +15,7 @@ set -u
 
 BIN=${MX_BIN:-/usr/local/bin/mx-core}
 OLD_BIN=${MX_OLD_BIN:-${PX_BIN:-/usr/local/bin/px-node-server}}
-# SS 现行二进制；旧版协议残留二进制（仅清理用）：
+# 旧版协议残留二进制（仅清理用，SS 已移除）：
 SS_BIN=${MX_SS_BIN:-/usr/local/bin/mx-core}
 OLD_SS_BIN=${MX_OLD_SS_BIN2:-${PX_SS_BIN:-/usr/local/bin/ss-server}}
 VL_BIN=${MX_VL_BIN:-${PX_VL_BIN:-/usr/local/bin/vless-server}}
@@ -28,6 +28,7 @@ SHORTCUT_ALIAS_OLD=${MX_SHORTCUT_ALIAS_OLD:-/usr/local/bin/mxpx}
 SHORTCUT_ALIAS=${MX_SHORTCUT_ALIAS:-${PX_SHORTCUT_ALIAS:-/usr/local/bin/px}}
 BBR_CONF=${MX_BBR_CONF:-${PX_BBR_CONF:-/etc/sysctl.d/99-bbr.conf}}
 MTU_CONF=${MX_MTU_CONF:-${PX_MTU_CONF:-/etc/sysctl.d/99-px-mtu.conf}}
+MX_SYSCTL_CONF=${MX_SYSCTL_CONF:-/etc/sysctl.d/99-mx.conf}
 DHCPCD_CONF=${MX_DHCPCD_CONF:-${PX_DHCPCD_CONF:-/etc/dhcpcd.conf}}
 SYSTEMD_DIR=${MX_SYSTEMD_DIR:-${PX_SYSTEMD_DIR:-/etc/systemd/system}}
 OPENRC_DIR=${MX_OPENRC_DIR:-${PX_OPENRC_DIR:-/etc/init.d}}
@@ -35,7 +36,8 @@ LE_DIR=${MX_LE_DIR:-${PX_LE_DIR:-/etc/letsencrypt}}
 RUN_DIR=${MX_RUN_DIR:-/run}
 LOG_DIR=${MX_LOG_DIR:-/var/log}
 
-# px-node / mx-ss 为现行服务；mx-vless / vlessplus / ssplus 为旧版残留，一并停删
+# px-node 为现行 MX-HTTPS 服务；mx-ss / ssplus / mx-vless /
+# vlessplus 为旧版残留，一并停删
 SERVICES="px-node mx-vless vlessplus mx-ss ssplus"
 
 die() { echo "错误：$*" >&2; exit 1; }
@@ -48,7 +50,7 @@ for d in "$CFG_DIR" "$ACME_WEBROOT"; do
 done
 
 if [ "${1:-}" != "-y" ] && [ "${1:-}" != "--yes" ] && [ "${MX_UNINSTALL_YES:-}" != "1" ]; then
-  printf '将全部卸载 MX（HTTPS 与 SS 节点及旧版协议残留，服务/配置/证书/mx 命令全删），确认？[Y/n] '
+  printf '将全部卸载 MX（MX-HTTPS 节点及旧 SS 等旧版协议残留，服务/配置/证书/mx 命令全删），确认？[Y/n] '
   read -r ans || ans=""
   case "$ans" in n|N|no|NO) echo "已取消。"; exit 0 ;; esac
 fi
@@ -123,4 +125,12 @@ net.ipv4.tcp_congestion_control = bbr" ]; then
   rm -f "$BBR_CONF"
 fi
 
-echo "MX 已全部卸载干净：HTTPS 与 SS 服务、二进制、配置、证书、mx/px/mxpx 命令、旧版协议残留及相关配置全部删除。"
+# UDP 缓冲上限：同理，内容与脚本写入完全一致才删
+if [ -f "$MX_SYSCTL_CONF" ] && [ "$(cat "$MX_SYSCTL_CONF")" = "net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216" ]; then
+  rm -f "$MX_SYSCTL_CONF"
+fi
+
+echo "MX 已全部卸载干净：MX-HTTPS 服务、二进制、配置、证书、mx/px/mxpx 命令、旧版协议残留（含旧 SS 服务）及相关配置全部删除。"

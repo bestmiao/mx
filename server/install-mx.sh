@@ -1,41 +1,38 @@
 #!/bin/bash
-# MX 一键安装：HTTPS + SS 两协议（自研 Go 核心，优先下载预编译二进制，
-# 下载失败回退源码编译；小内存/小硬盘机不再机上编译）
+# MX 一键安装：只留 MX-HTTPS 一个协议（自研 Go 核心，优先下载预编译
+# 二进制，下载失败回退源码编译；小内存/小硬盘机不再机上编译）。
+# SS 已移除：不再安装/查看/编辑，旧 mx-ss 服务在安装、更新、
+# 卸载时自动停删清理（见 cleanup_legacy_*），链接只剩 https://。
 # 用法：
 #   无参数运行进编号菜单；安装后输入 mx 进菜单（旧命令 px/mxpx 也可）
 #   主菜单：1 安装节点 / 2 查看节点 / 3 编辑节点 /
 #         4 卸载节点（只删节点，保留 mx 命令）/
 #         5 卸载脚本/全部卸载（节点+配置+证书+mx/px/mxpx 命令全删，确认回车=是）/
-#         6 开启BBR / 7 更新（脚本+核心一起更新，重启已装服务）/ 8 退出脚本
-#   安装子菜单：1 HTTPS / 2 SS / 3 全部安装（串行装两协议）/ 4 返回
-#   查看/编辑子菜单：1 HTTPS / 2 SS / 3 返回（查看无「查看全部」）
-#   卸载节点子菜单：1 HTTPS / 2 SS / 3 全部节点（保留 mx 命令）/ 4 返回
-#   bash install-mx.sh --proto mx|ss|all [--domain 域名] [--port 端口]
+#         6 开启BBR / 7 更新（脚本+核心一起更新，停删旧 mx-ss，
+#         重启 MX-HTTPS 服务）/ 8 退出脚本（无子菜单，选了直接做）
+#   bash install-mx.sh --proto mx [--domain 域名] [--port 端口]
 #       [--user 账号] [--pass 密码] [--email 邮箱] [--name 节点名]
-#       （不带 --proto 默认 mx=HTTPS，旧 --proto px/mxpx 同 mx；
-#       --proto ss 装 SS（--pass 为 PSK，缺省自动生成/沿用旧的）；
-#       --proto all 串行全部安装，--port/--pass 指 HTTPS，SS 用默认/
-#       沿用端口与 PSK；旧协议已移除，--proto vless 直接报错）
+#       （不带 --proto 默认 mx=MX-HTTPS，旧 --proto px/mxpx/https 同 mx；
+#       --proto ss/all/vless 已移除，直接报错只剩 MX-HTTPS）
+#   bash install-mx.sh update     更新脚本+核心（同菜单 7）
 #   bash install-mx.sh uninstall [mx|ss|vless]
-#       （mx=只卸载 HTTPS 节点、ss=只卸载 SS 节点，均保留 mx 命令；
-#       vless=只清理旧版服务残留；不带参数=全部卸载，连 mx 命令一起删）
-# 默认端口：HTTPS 443（TCP + UDP 真 HTTP/3，混淆 QUIC 跳跃 UDP 30000-30099）；
-#   SS 8443（TCP + UDP 跳跃 31000-31099，UDP 只回应能证明 PSK 的包：
-#   SS TCP 认证敲门或有效 PSK 的 UDP 包本身，错包静默丢弃不回应）
-# 证书：两协议共用节点域名一张 Let's Encrypt 证书（certbot HTTP-01
-#   自动申请/续期，改域名时同步更新）；服务运行时走 80 端口 webroot
+#       （mx=卸载 MX-HTTPS 节点并清理旧 SS 残留，保留 mx 命令；
+#       ss/vless=只清理对应旧版服务残留，MX-HTTPS 与 mx 命令保留；
+#       不带参数=全部卸载，连 mx 命令一起删）
+# 默认端口：MX-HTTPS 443（TCP + UDP 真 HTTP/3，混淆 QUIC 跳跃
+#   UDP 30000-30099），双栈监听，纯 IPv6 机器可用。
+# 证书：节点域名一张 Let's Encrypt 证书（certbot HTTP-01 自动
+#   申请/续期，改域名时同步更新）；服务运行时走 80 端口 webroot
 #   申请，否则 certbot 用 standalone 占 80 申请。
-# 旧版残留：旧协议已移除，不再安装/查看/编辑；安装成功后与全部卸载时
-#   自动清理其旧服务/二进制/配置残留（见 cleanup_legacy_*）。
 # 仓库路径设计（bestmiao/mx 仓库根目录；核心优先从 Release 下载
 # mx-core-linux-amd64|arm64 并校验 sha256sums.txt，失败才拉
 # main 分支 tarball 源码编译）：
 #   server/install-mx.sh 本脚本
-#   core/                           MX 内核单二进制（子命令 https/ss，服务仍两进程）
-#   evo/ + ss/                      两协议源码（core 合并编译）
+#   core/                           MX 内核单二进制（子命令 https/version）
+#   evo/                            MX-HTTPS 协议源码（core 编译）
 #   源码目录不在仓库里时直接报错并指明缺哪个路径，不装半成品。
 # 特性：伪装网站（Home Media Center）+ 防主动探测 + 防爆破 + MTU 修复，
-#   见 evo/server 与 ss 源码；重装沿用旧账号/密码/PSK，节点不失效；
+#   见 evo/server 源码；重装沿用旧账号/密码，节点不失效；
 #   新装独立生成凭据，不与其他节点共用。
 set -euo pipefail
 
@@ -44,24 +41,23 @@ OLD_BIN=${MX_OLD_BIN:-${PX_BIN:-/usr/local/bin/px-node-server}}
 CFG_DIR=${MX_CFG_DIR:-${PX_CFG_DIR:-/usr/local/etc/px-node}}
 ENV_FILE=$CFG_DIR/node.env
 SVC=px-node
-SS_BIN=${MX_SS_BIN:-/usr/local/bin/mx-core}
-OLD_SS_BIN=${MX_OLD_SS_BIN2:-${PX_SS_BIN:-/usr/local/bin/ss-server}}
-SS_ENV_FILE=$CFG_DIR/ss.env
-SS_SVC=mx-ss
-# 旧版协议已移除：以下仅供清理旧服务残留（cleanup_legacy_*），不再
-# 安装/查看/编辑。含更早旧名时代的服务/二进制名，一并清理；SS 现行
-# 服务 mx-ss / mx-core / ss.env 不在此列，正常安装/卸载。
+# 旧版协议已移除（SS 与更早的 VLESS）：以下仅供清理旧服务残留
+# （cleanup_legacy_*），不再安装/查看/编辑。含各旧名时代的
+# 服务/二进制名，一并停删；核心二进制 mx-core 本身不在清理
+# 之列（cleanup_legacy_services 里有护栏跳过 $BIN）。
 LEGACY_VLESS_BINS="${MX_VL_BIN:-${PX_VL_BIN:-/usr/local/bin/vless-server}} ${MX_OLD_VL_BIN:-/usr/local/bin/vlessplus-server}"
 LEGACY_VLESS_SVCS="mx-vless vlessplus"
 LEGACY_VLESS_ENV=$CFG_DIR/vless.env
-LEGACY_SSOLD_BINS="${MX_OLD_SS_BIN:-/usr/local/bin/ssplus-server}"
-LEGACY_SSOLD_SVCS="ssplus"
+LEGACY_SS_BINS="${MX_SS_BIN:-} ${MX_OLD_SS_BIN2:-${PX_SS_BIN:-/usr/local/bin/ss-server}} ${MX_OLD_SS_BIN:-/usr/local/bin/ssplus-server}"
+LEGACY_SS_SVCS="mx-ss ssplus"
+LEGACY_SS_ENV=$CFG_DIR/ss.env
 ACME_WEBROOT=${MX_ACME_WEBROOT:-${PX_ACME_WEBROOT:-/var/www/acme}}
 SHORTCUT=${MX_SHORTCUT:-${PX_SHORTCUT:-/usr/local/bin/mx}}
 SHORTCUT_ALIAS_OLD=${MX_SHORTCUT_ALIAS_OLD:-/usr/local/bin/mxpx}
 SHORTCUT_ALIAS=${MX_SHORTCUT_ALIAS:-${PX_SHORTCUT_ALIAS:-/usr/local/bin/px}}
 BBR_CONF=${MX_BBR_CONF:-${PX_BBR_CONF:-/etc/sysctl.d/99-bbr.conf}}
 MTU_CONF=${MX_MTU_CONF:-${PX_MTU_CONF:-/etc/sysctl.d/99-px-mtu.conf}}
+MX_SYSCTL_CONF=${MX_SYSCTL_CONF:-/etc/sysctl.d/99-mx.conf}
 DHCPCD_CONF=${MX_DHCPCD_CONF:-${PX_DHCPCD_CONF:-/etc/dhcpcd.conf}}
 SYSTEMD_DIR=${MX_SYSTEMD_DIR:-${PX_SYSTEMD_DIR:-/etc/systemd/system}}
 OPENRC_DIR=${MX_OPENRC_DIR:-${PX_OPENRC_DIR:-/etc/init.d}}
@@ -74,10 +70,6 @@ DEFAULT_USER=miao
 MX_DEFAULT_PORT=443
 MX_UDP_BASE=30000
 MX_UDP_HOP=100
-SS_DEFAULT_PORT=8443
-SS_UDP_BASE=31000
-SS_UDP_HOP=100
-ALL_MODE=0
 PREPARED=0
 TMP=""
 PKG=""
@@ -101,8 +93,6 @@ detect_os() {
 }
 
 https_installed() { [ -f "$ENV_FILE" ]; }
-ss_installed() { [ -f "$SS_ENV_FILE" ]; }
-installed() { https_installed; }
 
 # 读某个 env 文件里某个键的值（文件不存在或无此键输出空）
 env_get_from() {
@@ -110,7 +100,6 @@ env_get_from() {
   sed -n "s/^$2=//p" "$1" | head -1
 }
 env_get() { env_get_from "$ENV_FILE" "$1"; }
-ss_env_get() { env_get_from "$SS_ENV_FILE" "$1"; }
 
 # 改 env 文件里某个键（有则替换，无则追加）；值已校验不含空格/引号/$
 env_set() {
@@ -141,19 +130,6 @@ EOF
   chmod 600 "$ENV_FILE"
 }
 
-# SS env：域名 PSK 端口 名称 证书 私钥（SS_PSK 供 ss-server 读取）
-write_ss_env() {
-  mkdir -p "$CFG_DIR"
-  cat > "$SS_ENV_FILE" <<EOF
-SS_DOMAIN=$1
-SS_PSK=$2
-SS_PORT=$3
-SS_NAME=$4
-SS_CERT=$5
-SS_KEY=$6
-EOF
-  chmod 600 "$SS_ENV_FILE"
-}
 
 # URL 编码（账号/密码含 @ : / 等符号时链接才不会解析错位；普通字符原样）
 url_encode() {
@@ -180,7 +156,7 @@ print_node() { # 前缀
   local pre=$1 d pt nm
   d=$(env_get NODE_DOMAIN); pt=$(env_get NODE_PORT); nm=$(env_get NODE_NAME)
   pt=${pt:-$MX_DEFAULT_PORT}; nm=${nm:-${d%%.*}}
-  echo "${GREEN}${pre}协议：HTTPS${RESET}"
+  echo "${GREEN}${pre}协议：MX-HTTPS${RESET}"
   echo "${GREEN}${pre}域名：$d${RESET}"
   echo "${GREEN}${pre}端口：$pt${RESET}"
   echo "${GREEN}${pre}账号：$(env_get NODE_USER)${RESET}"
@@ -189,24 +165,6 @@ print_node() { # 前缀
   echo "${GREEN}${pre}节点链接：${RESET}$(mx_link "$(env_get NODE_USER)" "$(env_get NODE_PASS)" "$d" "$pt" "$nm")"
 }
 
-# SS 节点链接：PSK 转 raw-url base64，带 UDP 跳跃段参数
-ss_link() { # PSK 域名 端口 名称
-  local psk
-  psk=$(printf %s "$1" | tr '+/' '-_' | tr -d '=')
-  echo "ss://$psk@$2:$3?udp=$SS_UDP_BASE-$((SS_UDP_BASE + SS_UDP_HOP - 1))#$4"
-}
-
-print_ss_node() { # 前缀
-  local pre=$1 d pt nm
-  d=$(ss_env_get SS_DOMAIN); pt=$(ss_env_get SS_PORT); nm=$(ss_env_get SS_NAME)
-  pt=${pt:-$SS_DEFAULT_PORT}; nm=${nm:-${d%%.*}}
-  echo "${GREEN}${pre}协议：SS${RESET}"
-  echo "${GREEN}${pre}域名：$d${RESET}"
-  echo "${GREEN}${pre}端口：$pt${RESET}"
-  echo "${GREEN}${pre}PSK：$(ss_env_get SS_PSK)${RESET}"
-  echo "${GREEN}${pre}名称：$nm${RESET}"
-  echo "${GREEN}${pre}节点链接：${RESET}$(ss_link "$(ss_env_get SS_PSK)" "$d" "$pt" "$nm")"
-}
 
 # 提问，回车保留原值：标签 原值，结果打到 stdout（提示走 stderr，不污染捕获）
 ask_keep() {
@@ -243,48 +201,19 @@ valid_name() {
   return 0
 }
 
-# SS PSK：32 字节 base64（标准或 raw-url 写法都收，统一存标准写法）
-normalize_psk() {
-  local p=$1
-  p=$(printf %s "$p" | tr -- '-_' '+/')
-  case ${#p} in
-    43) p="$p=" ;;
-    44) ;;
-    *) return 1 ;;
-  esac
-  case "$p" in (*[!A-Za-z0-9+/=]*) return 1 ;; esac
-  printf %s "$p"
-}
 
-# 端口冲突检查（安装/编辑共用）：端口 协议；无冲突返回 0，冲突时把原因
-# 打到 stdout 并返回 1，调用方拒绝并提示。80 与两协议 UDP 跳段无条件
-# 保留，两协议主端口也不能相同。
-port_conflict() { # 端口 协议(https|ss)
-  local port=$1 proto=${2:-https} other=""
+# 端口冲突检查（安装/编辑共用）：无冲突返回 0，冲突时把原因
+# 打到 stdout 并返回 1，调用方拒绝并提示。80 与 UDP 跳段
+# 无条件保留（旧 SS 跳段 31000-31099 已随 SS 移除，不再保留）。
+port_conflict() { # 端口
+  local port=$1
   if [ "$port" -eq 80 ]; then
     echo "端口 80 已被 HTTP 监听/证书申请占用，换一个端口"
     return 1
   fi
   if [ "$port" -ge "$MX_UDP_BASE" ] && [ "$port" -le $((MX_UDP_BASE + MX_UDP_HOP - 1)) ]; then
-    echo "端口 $port 落在 HTTPS UDP 跳跃段 $MX_UDP_BASE-$((MX_UDP_BASE + MX_UDP_HOP - 1)) 内，换一个端口"
+    echo "端口 $port 落在 MX-HTTPS UDP 跳跃段 $MX_UDP_BASE-$((MX_UDP_BASE + MX_UDP_HOP - 1)) 内，换一个端口"
     return 1
-  fi
-  if [ "$port" -ge "$SS_UDP_BASE" ] && [ "$port" -le $((SS_UDP_BASE + SS_UDP_HOP - 1)) ]; then
-    echo "端口 $port 落在 SS UDP 跳跃段 $SS_UDP_BASE-$((SS_UDP_BASE + SS_UDP_HOP - 1)) 内，换一个端口"
-    return 1
-  fi
-  if [ "$proto" = ss ]; then
-    https_installed && other=$(env_get NODE_PORT)
-    if [ -n "$other" ] && [ "$port" -eq "$other" ]; then
-      echo "端口 $port 已被 HTTPS 节点占用，换一个端口"
-      return 1
-    fi
-  else
-    ss_installed && other=$(ss_env_get SS_PORT)
-    if [ -n "$other" ] && [ "$port" -eq "$other" ]; then
-      echo "端口 $port 已被 SS 节点占用，换一个端口"
-      return 1
-    fi
   fi
   return 0
 }
@@ -296,7 +225,7 @@ svc_file() { # 服务名
   else echo "$SYSTEMD_DIR/$1.service"; fi
 }
 
-# HTTPS 启动参数：读 env 现值。端口 TCP=HTTPS、UDP=真 HTTP/3（-h3-listen）；
+# MX-HTTPS 启动参数：读 env 现值。端口 TCP=MX-HTTPS、UDP=真 HTTP/3（-h3-listen）；
 # 混淆 QUIC 让出该 UDP 端口，基础端口挪到跳跃段首（-quic-listen 兼作总
 # 开关，跳跃循环自动跳过与基础重合的端口），实际只监听跳跃段。
 service_args() {
@@ -306,13 +235,6 @@ service_args() {
   echo "https -listen :$pt -h3-listen :$pt -quic-listen :$MX_UDP_BASE -quic-ports $MX_UDP_BASE-$((MX_UDP_BASE + MX_UDP_HOP - 1)) -http-listen :80 -cert $cert -key $key -acme-webroot $ACME_WEBROOT"
 }
 
-# SS 启动参数：TCP 主端口 + UDP 跳跃段（敲门门控在服务端内）；PSK 走 env。
-ss_service_args() {
-  local pt cert key
-  pt=$(ss_env_get SS_PORT); pt=${pt:-$SS_DEFAULT_PORT}
-  cert=$(ss_env_get SS_CERT); key=$(ss_env_get SS_KEY)
-  echo "ss -listen :$pt -udp $SS_UDP_BASE -hop $SS_UDP_HOP -cert $cert -key $key"
-}
 
 write_service_for() { # 服务名 二进制 参数 env文件 描述
   local svc=$1 bin=$2 args=$3 envf=$4 desc=$5 f
@@ -360,8 +282,9 @@ EOF
   fi
 }
 
-write_service() { write_service_for "$SVC" "$BIN" "$(service_args)" "$ENV_FILE" "HTTPS node server"; }
-write_ss_service() { write_service_for "$SS_SVC" "$SS_BIN" "$(ss_service_args)" "$SS_ENV_FILE" "SS node server"; }
+write_service() { write_service_for "$SVC" "$BIN" "$(service_args)" "$ENV_FILE" "MX-HTTPS node server"; }
+restart_service() { restart_service_for "$SVC"; }
+service_active() { service_active_for "$SVC"; }
 
 restart_service_for() { # 服务名
   detect_os
@@ -372,9 +295,6 @@ restart_service_for() { # 服务名
     systemctl restart "$1"
   fi
 }
-restart_service() { restart_service_for "$SVC"; }
-restart_ss_service() { restart_service_for "$SS_SVC"; }
-
 service_active_for() { # 服务名
   detect_os
   if [ "$PKG" = apk ]; then
@@ -383,9 +303,6 @@ service_active_for() { # 服务名
     systemctl is-active --quiet "$1"
   fi
 }
-service_active() { service_active_for "$SVC"; }
-ss_service_active() { service_active_for "$SS_SVC"; }
-
 # 重启并确认真的起来了：服务名 标签。失败重试一次。
 # 写 env/证书后必须走这里：只看 is-active 会被没重启成功的旧进程骗过
 # （旧进程还活着、拿着旧 PSK/临时证书，节点认证失败），重启失败
@@ -403,7 +320,6 @@ restart_verify() {
   echo "警告：$label 服务重启后未确认运行，请检查端口是否被占用、服务状态是否正常。"
   return 1
 }
-
 stop_service_for() { # 服务名，卸载用，失败不中断
   local svc=$1
   detect_os
@@ -419,11 +335,9 @@ stop_service_for() { # 服务名，卸载用，失败不中断
   [ "$PKG" = apk ] || systemctl daemon-reload 2>/dev/null || true
 }
 stop_service() { stop_service_for "$SVC"; }
-stop_ss_service() { stop_service_for "$SS_SVC"; }
-
 # 清理旧版已移除协议的服务残留：服务名列表 二进制列表 env文件。
 # 停删服务（systemd/OpenRC 按当前系统）、删服务定义/pid/日志、二进制与
-# env 配置；失败不中断。证书是节点域名那张，HTTPS 还在用时不能删，
+# env 配置；失败不中断。证书是节点域名那张，MX-HTTPS 还在用时不能删，
 # 故此处不碰证书（全部卸载时由 uninstall_full 删）。
 cleanup_legacy_services() {
   local svc bin
@@ -440,20 +354,26 @@ cleanup_legacy_services() {
           "$RUN_DIR/$svc.pid" "$LOG_DIR/$svc.log"
   done
   [ "$PKG" = apk ] || systemctl daemon-reload >/dev/null 2>&1 || true
-  for bin in $2; do rm -f "$bin"; done
+  for bin in $2; do
+    # 护栏：旧 SS 与 MX-HTTPS 共用过 mx-core，清理旧二进制绝不能
+    # 把现行核心删掉（MX_SS_BIN 可能就指着它）。
+    [ "$bin" = "$BIN" ] && continue
+    rm -f "$bin"
+  done
   rm -f "$3"
 }
-# 旧版 VLESS Reality 残留清理（协议已移除，仅清理，不再安装）
+# 旧版 VLESS 残留清理（协议已移除，仅清理，不再安装）
 cleanup_legacy_vless() {
   cleanup_legacy_services "$LEGACY_VLESS_SVCS" "$LEGACY_VLESS_BINS" "$LEGACY_VLESS_ENV"
 }
-# SS 更早旧名时代的残留清理（现行 mx-ss 服务不动）
-cleanup_legacy_ssold() {
-  cleanup_legacy_services "$LEGACY_SSOLD_SVCS" "$LEGACY_SSOLD_BINS" "$CFG_DIR/.ssold-none"
+# SS 残留清理（协议已移除，仅清理：停删 mx-ss/ssplus 服务、
+# 旧二进制与 ss.env；核心 mx-core 有护栏不删）
+cleanup_legacy_ss() {
+  cleanup_legacy_services "$LEGACY_SS_SVCS" "$LEGACY_SS_BINS" "$LEGACY_SS_ENV"
 }
 cleanup_legacy_all() {
   cleanup_legacy_vless
-  cleanup_legacy_ssold
+  cleanup_legacy_ss
 }
 
 # ---- 证书 ----
@@ -505,41 +425,29 @@ pick_cert() {
   fi
 }
 
-# 把域名/证书同步到 env 与服务定义：域名 证书 私钥 [restart] [协议]
-# 指定协议的 env 无条件更新；另一协议若同域名（共用一张证书）一并更新。
+# 把域名/证书同步到 env 与服务定义：域名 证书 私钥 [restart]
 sync_cert() {
-  local domain=$1 cert=$2 key=$3 restart=${4:-} proto=${5:-https} did_https=0 did_ss=0
-  if https_installed && { [ "$proto" = https ] || [ "$(env_get NODE_DOMAIN)" = "$domain" ]; }; then
-    env_set "$ENV_FILE" NODE_DOMAIN "$domain"
-    env_set "$ENV_FILE" NODE_CERT "$cert"
-    env_set "$ENV_FILE" NODE_KEY "$key"
-    write_service
-    did_https=1
-  fi
-  if ss_installed && { [ "$proto" = ss ] || [ "$(ss_env_get SS_DOMAIN)" = "$domain" ]; }; then
-    env_set "$SS_ENV_FILE" SS_DOMAIN "$domain"
-    env_set "$SS_ENV_FILE" SS_CERT "$cert"
-    env_set "$SS_ENV_FILE" SS_KEY "$key"
-    write_ss_service
-    did_ss=1
-  fi
+  local domain=$1 cert=$2 key=$3 restart=${4:-}
+  https_installed || return 0
+  env_set "$ENV_FILE" NODE_DOMAIN "$domain"
+  env_set "$ENV_FILE" NODE_CERT "$cert"
+  env_set "$ENV_FILE" NODE_KEY "$key"
+  write_service
   if [ "$restart" = restart ]; then
-    local rc=0
-    [ "$did_https" = 1 ] && { restart_verify "$SVC" HTTPS || rc=1; }
-    [ "$did_ss" = 1 ] && { restart_verify "$SS_SVC" SS || rc=1; }
-    return $rc
+    restart_verify "$SVC" MX-HTTPS
+    return $?
   fi
   return 0
 }
 
-# 域名/证书变更后申请真证书并同步：域名 [邮箱] [协议]；成功返回 0
+# 域名/证书变更后申请真证书并同步：域名 [邮箱]；成功返回 0
 # 调用前服务须已按新域名（临时证书）起好，80 端口才有着落
 apply_cert() {
-  local domain=$1 email=${2:-} proto=${3:-https}
+  local domain=$1 email=${2:-}
   echo "申请证书（$domain）..."
   if issue_cert "$domain" "$email"; then
     if ! sync_cert "$domain" "$LE_DIR/live/$domain/fullchain.pem" \
-        "$LE_DIR/live/$domain/privkey.pem" restart "$proto"; then
+        "$LE_DIR/live/$domain/privkey.pem" restart; then
       echo "警告：证书已签发，但服务重启未确认，收尾会再重启一次。"
       return 1
     fi
@@ -586,6 +494,24 @@ fix_mtu() {
   return 0
 }
 
+# UDP socket 缓冲上限：核心把 QUIC/H3 的 socket 收发缓冲调到
+# 4MiB，但系统默认 net.core.rmem_max/wmem_max（常约 200KiB）会
+# 把它截断，视频突发时接收缓冲溢出丢包、吞吐上不去。放宽到
+# 16MiB 并持久化（Alpine/Debian 都读 /etc/sysctl.d/*.conf）。
+# 失败只警告不中断安装（与 fix_mtu 同风格）。
+tune_socket_buffers() {
+  mkdir -p "$(dirname "$MX_SYSCTL_CONF")" 2>/dev/null || true
+  printf 'net.core.rmem_max = 16777216\nnet.core.wmem_max = 16777216\nnet.ipv4.tcp_rmem = 4096 87380 16777216\nnet.ipv4.tcp_wmem = 4096 65536 16777216\n' \
+    > "$MX_SYSCTL_CONF" 2>/dev/null || true
+  sysctl -p "$MX_SYSCTL_CONF" >/dev/null 2>&1 || {
+    sysctl -w net.core.rmem_max=16777216 >/dev/null 2>&1 || true
+    sysctl -w net.core.wmem_max=16777216 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.tcp_rmem="4096 87380 16777216" >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.tcp_wmem="4096 65536 16777216" >/dev/null 2>&1 || true
+  }
+  return 0
+}
+
 enable_bbr() {
   mkdir -p "$(dirname "$BBR_CONF")"
   cat > "$BBR_CONF" <<EOF
@@ -601,6 +527,7 @@ EOF
   echo "当前拥塞控制：$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)"
   echo "当前队列算法：$(sysctl -n net.core.default_qdisc 2>/dev/null || echo 未知)"
   fix_mtu
+  tune_socket_buffers
 }
 
 # 快捷键 mx：把本脚本装到 /usr/local/bin/mx，以后输入 mx 进菜单（旧命令 px/mxpx 做别名）。
@@ -717,7 +644,7 @@ install_go() {
 }
 
 # 下载预编译核心并校验 sha256：标签 目标二进制；成功返回 0，失败返回 1
-# （调用方回退源码编译）。校验文件 sha256sums.txt 两协议共用，只下一次。
+# （调用方回退源码编译）。校验文件 sha256sums.txt 只下一次。
 download_core() {
   local label=$1 bin=$2 arch name want got
   case "$(uname -m)" in
@@ -728,12 +655,14 @@ download_core() {
   name=mx-core-linux-$arch
   [ -n "$TMP" ] || TMP=$(mktemp -d)
   if [ ! -f "$TMP/sha256sums.txt" ]; then
-    curl -fsSL --connect-timeout 15 "$BIN_BASE_URL/sha256sums.txt" \
+    curl -fsSL --connect-timeout 15 --retry 3 --retry-delay 2 --max-time 60 \
+      "$BIN_BASE_URL/sha256sums.txt" \
       -o "$TMP/sha256sums.txt" 2>/dev/null || return 1
   fi
   want=$(awk -v n="$name" '$2 == n { print $1 }' "$TMP/sha256sums.txt" | head -1)
   [ -n "$want" ] || return 1
-  curl -fsSL --connect-timeout 15 "$BIN_BASE_URL/$name" -o "$TMP/$name" 2>/dev/null || return 1
+  curl -fsSL --connect-timeout 15 --retry 3 --retry-delay 2 --max-time 300 \
+    "$BIN_BASE_URL/$name" -o "$TMP/$name" 2>/dev/null || return 1
   if command -v sha256sum >/dev/null 2>&1; then
     got=$(sha256sum "$TMP/$name" | awk '{ print $1 }')
   else
@@ -747,7 +676,7 @@ download_core() {
 }
 
 # 编译核心并安装到目标路径：标签 源码子目录 包路径 目标二进制
-# （core 合并编译，子命令 https/ss）
+# （core 单二进制，子命令 https/version）
 # 小硬盘（1G）编译防爆：Go 工具链本身占 200MB+，可用 268MB 时缓存
 # 全落磁盘必爆、全放 tmpfs 又挤爆小内存机的内存盘（实测峰值 241MB）。
 # 拆开放：构建缓存/临时/产物放 tmpfs（实测约 111MB），模块缓存留磁盘
@@ -815,8 +744,7 @@ json_field() {
   grep -o "\"$2\": *\"[^\"]*\"" "$1" 2>/dev/null | head -1 | sed 's/.*: *"//;s/"$//' || true
 }
 
-# 安装前共用准备：依赖+源码只做一次（全部安装两协议共用，串行编译、
-# 每协议编译完清缓存，小盘峰值只占一份）。
+# 安装前准备：依赖只装一次，编译完清缓存，小盘峰值只占一份。
 prepare_install() {
   [ "$PREPARED" = 1 ] && return 0
   install_deps
@@ -828,8 +756,12 @@ prepare_install() {
   PREPARED=1
 }
 
-# 安装收尾：快捷键+旧残留清理+删临时目录。全部安装时只在最后做一次。
+# 安装收尾：BBR/调优+快捷键+旧协议残留清理（含停删旧 mx-ss）+删临时目录。
 finish_install() {
+  # 新装默认开 BBR+fq（+MTU/缓冲调优，enable_bbr 内含）：
+  # 以前只有菜单 6 和更新路径开，新节点跑默认 cubic，
+  # 高 RTT 视频单流吞吐差一截。失败只警告不中断收尾。
+  enable_bbr || echo "警告：BBR/缓冲调优未完全成功，节点不受影响，可稍后选菜单 6 重试。"
   install_shortcut
   cleanup_legacy_all
   [ -n "$TMP" ] && rm -rf "$TMP"
@@ -838,15 +770,14 @@ finish_install() {
   TMP=""
 }
 
-# 证书处理（两协议共用一张）：协议。已有 LE 证书只同步不重申请；
-# Alpine 加每日续期 cron。
-ensure_cert() { # 协议(https|ss)
+# 证书处理：已有 LE 证书只同步不重申请；Alpine 加每日续期 cron。
+ensure_cert() {
   if [ -f "$LE_DIR/live/$DOMAIN/fullchain.pem" ]; then
     sync_cert "$DOMAIN" "$LE_DIR/live/$DOMAIN/fullchain.pem" \
-      "$LE_DIR/live/$DOMAIN/privkey.pem" restart "$1"
+      "$LE_DIR/live/$DOMAIN/privkey.pem" restart
     echo "证书已由 certbot 管理，自动续期。"
   else
-    apply_cert "$DOMAIN" "$EMAIL" "$1" || true
+    apply_cert "$DOMAIN" "$EMAIL" || true
   fi
   if [ "$PKG" = apk ]; then
     { crontab -l 2>/dev/null | grep -v 'certbot renew' || true
@@ -855,16 +786,17 @@ ensure_cert() { # 协议(https|ss)
   fi
 }
 
-# 安装 HTTPS 节点：字段读全局 DOMAIN/PORT/USER_NAME/PASS/EMAIL/NAME
+# 安装 MX-HTTPS 节点：字段读全局 DOMAIN/PORT/USER_NAME/PASS/EMAIL/NAME
 # （菜单模式全空走交互提问，参数模式预填；回车沿用旧值/默认值）
 install_https_node() {
   detect_os
   fix_mtu
+  tune_socket_buffers
 
   # 沿用旧配置：本节点 env > 旧版已移除协议 env 里的域名（迁移沿用，
   # 装完清理其残留）> 旧 sing-box config.json
   [ -n "$DOMAIN" ] || DOMAIN=$(env_get NODE_DOMAIN)
-  [ -n "$DOMAIN" ] || DOMAIN=$(ss_env_get SS_DOMAIN)
+  [ -n "$DOMAIN" ] || DOMAIN=$(env_get_from "$LEGACY_SS_ENV" SS_DOMAIN)
   [ -n "$DOMAIN" ] || DOMAIN=$(env_get_from "$LEGACY_VLESS_ENV" VLESS_DOMAIN)
   [ -n "$PORT" ] || PORT=$(env_get NODE_PORT)
   [ -n "$USER_NAME" ] || USER_NAME=$(env_get NODE_USER)
@@ -900,16 +832,16 @@ install_https_node() {
   valid_credential "$PASS" || die "密码不对：不能含空格和 \$ \` \" ' \\ ; & | 等符号"
   # 端口冲突：80 / UDP 跳段，撞上拒绝安装
   local conflict
-  conflict=$(port_conflict "$PORT" https) || die "$conflict"
+  conflict=$(port_conflict "$PORT") || die "$conflict"
 
-  echo "证书验证走 HTTP-01，需要 80 端口公网可达（安全组/防火墙放行 80、$PORT 的 TCP 和 UDP，UDP 给 HTTP/3 用；混淆 QUIC 端口跳跃还要放行 UDP 30000-30099，没放行时 QUIC 传输不可用，HTTPS/HTTP3 不受影响）。"
+  echo "证书验证走 HTTP-01，需要 80 端口公网可达（安全组/防火墙放行 80、$PORT 的 TCP 和 UDP，UDP 给 HTTP/3 用；混淆 QUIC 端口跳跃还要放行 UDP 30000-30099，没放行时 QUIC 传输不可用，MX-HTTPS/HTTP3 不受影响）。"
 
-  progress 5 "准备安装 HTTPS"
+  progress 5 "准备安装 MX-HTTPS"
   progress 10 "安装依赖与下载源码"
   prepare_install
   progress 35 "依赖与源码就绪"
   progress 45 "下载 MX 内核"
-  build_core HTTPS core . "$BIN"
+  build_core MX-HTTPS core . "$BIN"
   progress 70 "核心就绪，写入配置"
 
   # 写 env（凭据：重装沿用旧的，新装现生成）
@@ -929,150 +861,40 @@ install_https_node() {
     || echo "警告：服务未在运行，请检查服务状态后重跑本脚本。"
 
   progress 90 "处理证书"
-  ensure_cert https
+  ensure_cert
 
   # 收尾强制重启+验证：确保证书同步后跑的是新进程（新 env/新证书），
   # 不是证书切换前那个旧进程。
   progress 95 "重启确认"
-  restart_verify "$SVC" HTTPS || true
+  restart_verify "$SVC" MX-HTTPS || true
 
   progress_end
   progress 98 "收尾"
-  [ "$ALL_MODE" = 1 ] || finish_install
-  progress 100 "HTTPS 安装完成"
+  finish_install
+  progress 100 "MX-HTTPS 安装完成"
   progress_end
   echo ""
-  echo "HTTPS 安装完成。"
+  echo "MX-HTTPS 安装完成。"
   print_node "  "
   echo ""
-  echo "提醒：云防火墙/安全组放行 UDP $PORT（HTTP/3）和 UDP 30000-30099（混淆 QUIC 端口跳跃段）；跳跃段没放行时 QUIC 传输不可用，HTTPS/HTTP3 不受影响。"
-}
-
-# 安装 SS 节点：字段读全局 DOMAIN/PORT/PASS(PSK)/EMAIL/NAME
-# （菜单模式全空走交互提问，参数模式预填；回车沿用旧值/默认值；
-# 全部安装时域名/名称与 HTTPS 共用，不再重复问）
-install_ss_node() {
-  detect_os
-  fix_mtu
-  local conflict psk
-
-  [ -n "$DOMAIN" ] || DOMAIN=$(ss_env_get SS_DOMAIN)
-  [ -n "$DOMAIN" ] || DOMAIN=$(env_get NODE_DOMAIN)
-  [ -n "$DOMAIN" ] || DOMAIN=$(env_get_from "$LEGACY_VLESS_ENV" VLESS_DOMAIN)
-  [ -n "$PORT" ] || PORT=$(ss_env_get SS_PORT)
-  [ -n "$PASS" ] || PASS=$(ss_env_get SS_PSK)
-  [ -n "$NAME" ] || NAME=$(ss_env_get SS_NAME)
-
-  if [ "$ALL_MODE" != 1 ]; then
-    if [ -n "$DOMAIN" ]; then
-      DOMAIN=$(ask_keep "域名（须已解析到本机，回车沿用 $DOMAIN）" "$DOMAIN")
-    else
-      DOMAIN=$(ask_keep "域名（须已解析到本机，如 mx.example.org）" "")
-    fi
-  fi
-  PORT=$(ask_keep "SS 端口（可自定义，回车默认 ${PORT:-$SS_DEFAULT_PORT}）" "${PORT:-$SS_DEFAULT_PORT}")
-  PORT=${PORT:-$SS_DEFAULT_PORT}
-  NAME=${NAME:-${DOMAIN%%.*}}
-
-  valid_domain "$DOMAIN" || die "域名不对：$DOMAIN（须是已解析到本机域名）"
-  valid_port "$PORT" || die "端口不对：$PORT（1-65535）"
-  valid_name "$NAME" || die "名称不对：不能含空格和 # / ? 等符号"
-  if [ -z "$PASS" ]; then
-    # 每节点独立随机 PSK：新装现生成，不与任何已有节点共用
-    PASS=$(head -c 32 /dev/urandom | base64 | tr -d '\n') || die "生成随机 PSK 失败"
-    [ -n "$PASS" ] || die "生成随机 PSK 失败"
-  fi
-  psk=$(normalize_psk "$PASS") || die "PSK 不对：须是 32 字节的 base64（缺省自动生成）"
-  PASS=$psk
-  conflict=$(port_conflict "$PORT" ss) || die "$conflict"
-
-  echo "证书验证走 HTTP-01，需要 80 端口公网可达（安全组/防火墙放行 80、SS 的 TCP $PORT 和 UDP $SS_UDP_BASE-$((SS_UDP_BASE + SS_UDP_HOP - 1))；SS UDP 只回应能证明 PSK 的包，错包静默丢弃）。"
-
-  progress 5 "准备安装 SS"
-  progress 10 "安装依赖与下载源码"
-  prepare_install
-  progress 35 "依赖与源码就绪"
-  progress 45 "下载 MX 内核"
-  build_core SS core . "$SS_BIN"
-  progress 70 "核心就绪，写入配置"
-
-  pick_cert "$DOMAIN"
-  write_ss_env "$DOMAIN" "$PASS" "$PORT" "$NAME" "$CERT" "$KEY"
-
-  progress 75 "写入服务"
-  write_ss_service
-  progress 85 "启动服务"
-  restart_ss_service \
-    || echo "警告：SS 服务启动失败，请检查端口是否被占用、服务状态是否正常。"
-  sleep 2
-  ss_service_active \
-    || echo "警告：SS 服务未在运行，请检查服务状态后重跑本脚本。"
-
-  progress 90 "处理证书"
-  ensure_cert ss
-
-  # 收尾强制重启+验证：确保证书同步后跑的是新进程（新 env/新证书），
-  # 不是证书切换前那个旧进程。
-  progress 95 "重启确认"
-  restart_verify "$SS_SVC" SS || true
-
-  progress_end
-  progress 98 "收尾"
-  [ "$ALL_MODE" = 1 ] || finish_install
-  progress 100 "SS 安装完成"
-  progress_end
-  echo ""
-  echo "SS 安装完成。"
-  print_ss_node "  "
-  echo ""
-  echo "提醒：云防火墙/安全组放行 SS 的 TCP $PORT 和 UDP $SS_UDP_BASE-$((SS_UDP_BASE + SS_UDP_HOP - 1))（UDP 跳跃段，只回应能证明 PSK 的包）。"
-}
-
-# 全部安装：HTTPS 与 SS 串行装（一个装完确认服务再装下一个），
-# 依赖/源码/证书共用。
-install_all() {
-  local domain email name
-  ALL_MODE=1
-  install_https_node
-  if ! service_active; then
-    ALL_MODE=0
-    die "HTTPS 服务未确认运行，停止全部安装（SS 未装）；检查后重跑，凭据不变"
-  fi
-  domain=$DOMAIN; email=$EMAIL; name=$NAME
-  DOMAIN=$domain; EMAIL=$email; NAME=$name
-  PORT=""; USER_NAME=""; PASS=""
-  install_ss_node
-  finish_install
-  ALL_MODE=0
-  if ! ss_service_active; then
-    echo "警告：SS 服务未确认运行，请检查服务状态后重跑本脚本。"
-  fi
-  echo ""
-  echo "全部安装完成（HTTPS + SS）。"
+  echo "提醒：云防火墙/安全组放行 UDP $PORT（HTTP/3）和 UDP 30000-30099（混淆 QUIC 端口跳跃段）；跳跃段没放行时 QUIC 传输不可用，MX-HTTPS/HTTP3 不受影响。"
 }
 
 # ---- 查看 / 编辑 ----
 show_https_node() {
   if ! https_installed; then
-    echo "HTTPS 还没安装，先选 1 安装节点。"
+    echo "MX-HTTPS 还没安装，先选 1 安装节点。"
     return 0
   fi
   print_node ""
 }
 
-show_ss_node() {
-  if ! ss_installed; then
-    echo "SS 还没安装，先选 1 安装节点。"
-    return 0
-  fi
-  print_ss_node ""
-}
 
-# 编辑 HTTPS 节点：逐项提问，回车保留原值；改域名同步证书
+# 编辑 MX-HTTPS 节点：逐项提问，回车保留原值；改域名同步证书
 edit_https_node() {
   local d pt nm nd npt nnm u pw nu npw restarted conflict
   if ! https_installed; then
-    echo "HTTPS 还没安装，先选 1 安装节点。"
+    echo "MX-HTTPS 还没安装，先选 1 安装节点。"
     return 0
   fi
   d=$(env_get NODE_DOMAIN)
@@ -1087,7 +909,7 @@ edit_https_node() {
   valid_domain "$nd" || { echo "域名不对，未修改。"; return 0; }
   valid_port "$npt" || { echo "端口不对，未修改。"; return 0; }
   valid_name "$nnm" || { echo "名称不对，未修改。"; return 0; }
-  conflict=$(port_conflict "$npt" https) || { echo "$conflict，未修改。"; return 0; }
+  conflict=$(port_conflict "$npt") || { echo "$conflict，未修改。"; return 0; }
   u=$(env_get NODE_USER); pw=$(env_get NODE_PASS)
   nu=$(ask_keep "账号（回车保留 $u）" "$u")
   npw=$(ask_keep "密码（回车保留原密码）" "$pw")
@@ -1100,15 +922,15 @@ edit_https_node() {
   env_set "$ENV_FILE" NODE_NAME "$nnm"
 
   pick_cert "$nd"
-  sync_cert "$nd" "$CERT" "$KEY" "" https
+  sync_cert "$nd" "$CERT" "$KEY" ""
   if [ "$CERT" != "$LE_DIR/live/$nd/fullchain.pem" ]; then
     # 先按临时证书起服务给 certbot webroot 用，再申请真证书
-    restart_verify "$SVC" HTTPS || true
-    apply_cert "$nd" "" https || true
+    restart_verify "$SVC" MX-HTTPS || true
+    apply_cert "$nd" "" || true
   fi
   # 最后强制重启+验证，确保新 env/新证书被新进程加载
   restarted=1
-  restart_verify "$SVC" HTTPS || restarted=0
+  restart_verify "$SVC" MX-HTTPS || restarted=0
   [ "$restarted" = 1 ] \
     || echo "警告：配置已保存，但服务重启失败，请检查端口是否被占用、服务状态是否正常。"
   install_shortcut
@@ -1121,118 +943,36 @@ edit_https_node() {
   print_node "  "
 }
 
-# 编辑 SS 节点：逐项提问，回车保留原值；改域名同步证书
-edit_ss_node() {
-  local d pt nm nd npt nnm psk npsk restarted conflict
-  if ! ss_installed; then
-    echo "SS 还没安装，先选 1 安装节点。"
-    return 0
-  fi
-  d=$(ss_env_get SS_DOMAIN)
-  pt=$(ss_env_get SS_PORT); nm=$(ss_env_get SS_NAME)
-  pt=${pt:-$SS_DEFAULT_PORT}; nm=${nm:-${d%%.*}}
-  echo "当前节点："
-  print_ss_node "  "
-  echo "逐项修改，回车保留原值。"
-  nd=$(ask_keep "域名（回车保留 $d）" "$d")
-  npt=$(ask_keep "端口（可自定义，回车保留 $pt）" "$pt")
-  nnm=$(ask_keep "名称（回车保留 $nm）" "$nm")
-  valid_domain "$nd" || { echo "域名不对，未修改。"; return 0; }
-  valid_port "$npt" || { echo "端口不对，未修改。"; return 0; }
-  valid_name "$nnm" || { echo "名称不对，未修改。"; return 0; }
-  conflict=$(port_conflict "$npt" ss) || { echo "$conflict，未修改。"; return 0; }
-  psk=$(ss_env_get SS_PSK)
-  npsk=$(ask_keep "PSK（回车保留原 PSK）" "$psk")
-  npsk=$(normalize_psk "$npsk") || { echo "PSK 不对，未修改。"; return 0; }
-
-  env_set "$SS_ENV_FILE" SS_PSK "$npsk"
-  env_set "$SS_ENV_FILE" SS_PORT "$npt"
-  env_set "$SS_ENV_FILE" SS_NAME "$nnm"
-
-  pick_cert "$nd"
-  sync_cert "$nd" "$CERT" "$KEY" "" ss
-  if [ "$CERT" != "$LE_DIR/live/$nd/fullchain.pem" ]; then
-    # 先按临时证书起服务给 certbot webroot 用，再申请真证书
-    restart_verify "$SS_SVC" SS || true
-    apply_cert "$nd" "" ss || true
-  fi
-  # 最后强制重启+验证，确保新 env/新证书被新进程加载
-  restarted=1
-  restart_verify "$SS_SVC" SS || restarted=0
-  [ "$restarted" = 1 ] \
-    || echo "警告：配置已保存，但 SS 服务重启失败，请检查端口是否被占用、服务状态是否正常。"
-  install_shortcut
-  echo ""
-  if [ "$restarted" = 1 ]; then
-    echo "编辑完成，服务已重启。"
-  else
-    echo "编辑已保存，服务未重启成功。"
-  fi
-  print_ss_node "  "
-}
-
 # ---- 卸载 ----
-# 证书是否还被另一协议同域名节点使用：域名 另一协议(https|ss)
-cert_shared_with() {
-  if [ "$2" = ss ]; then
-    ss_installed && [ "$(ss_env_get SS_DOMAIN)" = "$1" ]
-  else
-    https_installed && [ "$(env_get NODE_DOMAIN)" = "$1" ]
-  fi
-}
-
-# 卸载 HTTPS 节点：只删该节点（服务/二进制/env；证书与另一协议
-# 共用时保留），保留 mx 命令。与全部卸载（uninstall_full）区分。
+# 卸载节点：删 MX-HTTPS 服务/二进制/env/证书，并清理旧 SS
+# 等已移除协议残留；保留 mx 命令。与全部卸载区分。
 uninstall_https_node() {
   local domain
-  if ! https_installed && [ ! -f "$BIN" ]; then
-    echo "HTTPS 还没安装，不用卸载。"
-    return 0
-  fi
   domain=$(env_get NODE_DOMAIN)
-  stop_service
-  ss_installed || rm -f "$BIN"
-  rm -f "$OLD_BIN" "$ENV_FILE"
-  if [ -n "$domain" ] && ! cert_shared_with "$domain" ss; then
-    rm -f "$CFG_DIR/temp.crt" "$CFG_DIR/temp.key"
-    if command -v certbot >/dev/null 2>&1; then
-      certbot delete --cert-name "$domain" --non-interactive 2>/dev/null || true
-    fi
-  fi
-  echo "已卸载 HTTPS 节点（服务、二进制、配置已删除；mx 命令保留，输入 mx 可重新安装）"
-}
-
-# 卸载 SS 节点：同上，只删 SS，HTTPS 与 mx 命令保留。
-uninstall_ss_node() {
-  local domain
-  if ! ss_installed && [ ! -f "$SS_BIN" ]; then
-    echo "SS 还没安装，不用卸载。"
+  if ! https_installed && [ ! -f "$BIN" ] && [ ! -f "$LEGACY_SS_ENV" ]; then
+    echo "MX-HTTPS 还没安装，不用卸载。"
     return 0
   fi
-  domain=$(ss_env_get SS_DOMAIN)
-  stop_ss_service
-  https_installed || rm -f "$SS_BIN"
-  rm -f "$OLD_SS_BIN" "$SS_ENV_FILE"
-  if [ -n "$domain" ] && ! cert_shared_with "$domain" https; then
+  stop_service
+  cleanup_legacy_all
+  rm -f "$BIN" "$OLD_BIN" "$ENV_FILE"
+  if [ -n "$domain" ]; then
     rm -f "$CFG_DIR/temp.crt" "$CFG_DIR/temp.key"
     if command -v certbot >/dev/null 2>&1; then
       certbot delete --cert-name "$domain" --non-interactive 2>/dev/null || true
     fi
   fi
-  echo "已卸载 SS 节点（服务、二进制、配置已删除；mx 命令保留，输入 mx 可重新安装）"
+  echo "已卸载 MX-HTTPS 节点（服务、二进制、配置与旧协议残留已删除；mx 命令保留，输入 mx 可重新安装）"
 }
 
-# 卸载全部节点（HTTPS + SS），保留 mx 命令
-uninstall_all_nodes() {
-  uninstall_https_node
-  uninstall_ss_node
-}
-
-# 只清旧版已移除协议的残留（uninstall vless）：两协议节点与 mx 命令保留
-uninstall_legacy() { # vless
-  cleanup_legacy_vless
-  cleanup_legacy_ssold
-  echo "已清理旧版服务残留（服务、二进制、配置已删除；HTTPS/SS 节点与 mx 命令保留）"
+# 只清某个已移除协议的残留（uninstall ss|vless）：MX-HTTPS
+# 节点与 mx 命令保留。
+uninstall_legacy() { # ss|vless
+  case "$1" in
+    ss) cleanup_legacy_ss ;;
+    *) cleanup_legacy_vless ;;
+  esac
+  echo "已清理旧版 $1 服务残留（服务、二进制、配置已删除；MX-HTTPS 节点与 mx 命令保留）"
 }
 
 # 卸载脚本/全部卸载：完整清理，服务/二进制/配置/证书/mx 命令全清，
@@ -1246,21 +986,20 @@ uninstall_full() {
       die "目录异常（$d），拒绝卸载删除" ;;
     esac
   done
-  printf '将全部卸载：HTTPS 与 SS 节点、旧版协议残留、配置、证书、mx/px/mxpx 命令全部删除（与「卸载节点」不同，卸载后 mx 命令也没了），确认？[Y/n] '
+  printf '将全部卸载：MX-HTTPS 节点、旧版协议残留（含旧 SS 服务）、配置、证书、mx/px/mxpx 命令全部删除（与「卸载节点」不同，卸载后 mx 命令也没了），确认？[Y/n] '
   read -r ans || ans=""
   case "$ans" in n|N|no|NO|No) echo "已取消。"; return 1 ;; esac
 
   # 先收集节点域名（删配置前），证书只删这些域名
-  for f in "$ENV_FILE" "$SS_ENV_FILE" "$LEGACY_VLESS_ENV"; do
+  for f in "$ENV_FILE" "$LEGACY_SS_ENV" "$LEGACY_VLESS_ENV"; do
     [ -f "$f" ] || continue
     d=$(sed -n 's/^[A-Z_]*DOMAIN=//p' "$f" | head -1 | tr -d '"'"'"' \r')
     case " $domains " in *" $d "*) ;; *) [ -n "$d" ] && domains="$domains $d" ;; esac
   done
 
   stop_service
-  stop_ss_service
   cleanup_legacy_all
-  rm -f "$BIN" "$SS_BIN" "$OLD_BIN" "$OLD_SS_BIN"
+  rm -f "$BIN" "$OLD_BIN"
   rm -rf "$CFG_DIR"
   rm -f "$SHORTCUT" "$SHORTCUT_ALIAS" "$SHORTCUT_ALIAS_OLD"
 
@@ -1298,119 +1037,53 @@ net.ipv4.tcp_congestion_control = bbr" ]; then
     rm -f "$BBR_CONF"
   fi
 
-  echo "已全部卸载：HTTPS 与 SS 服务、二进制、配置、证书、mx/px/mxpx 命令、旧版协议残留及相关配置全部删除。"
+  # UDP 缓冲上限：同理，内容与脚本写入完全一致才删
+  if [ -f "$MX_SYSCTL_CONF" ] && [ "$(cat "$MX_SYSCTL_CONF")" = "net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216" ]; then
+    rm -f "$MX_SYSCTL_CONF"
+  fi
+
+  echo "已全部卸载：MX-HTTPS 服务、二进制、配置、证书、mx/px/mxpx 命令、旧版协议残留（含旧 SS 服务）及相关配置全部删除。"
 }
 
 
 # ---- 菜单 ----
-# 子菜单在子 shell 里跑（主菜单 case 处）：单项失败只回子菜单/主菜单。
-menu_install() {
-  local choice
-  while true; do
-    echo ""
-    echo "安装节点"
-    echo "1. HTTPS"
-    echo "2. SS"
-    echo "3. 全部安装"
-    echo "4. 返回"
-    printf "请选择 [1-4]: "
-    read -r choice || return 0
-    case "$choice" in
-      1) ( DOMAIN="" PORT="" USER_NAME="" PASS="" EMAIL="" NAME=""; install_https_node ) \
-           || echo "安装未完成，看上面错误；改好后重新选 1。" ;;
-      2) ( DOMAIN="" PORT="" USER_NAME="" PASS="" EMAIL="" NAME=""; install_ss_node ) \
-           || echo "安装未完成，看上面错误；改好后重新选 2。" ;;
-      3) ( DOMAIN="" PORT="" USER_NAME="" PASS="" EMAIL="" NAME=""; install_all ) \
-           || echo "全部安装未完成，看上面错误；改好后重新选 3（已装好的凭据不变）。" ;;
-      4) return 0 ;;
-      *) echo "输入不对，请输入 1-4" ;;
-    esac
-  done
-}
+# 单项在子 shell 里跑（主菜单 case 处）：失败只回主菜单。
 
-menu_show() {
-  local choice
-  while true; do
-    echo ""
-    echo "查看节点"
-    echo "1. HTTPS"
-    echo "2. SS"
-    echo "3. 返回"
-    printf "请选择 [1-3]: "
-    read -r choice || return 0
-    case "$choice" in
-      1) show_https_node ;;
-      2) show_ss_node ;;
-      3) return 0 ;;
-      *) echo "输入不对，请输入 1-3" ;;
-    esac
-  done
-}
-
-menu_edit() {
-  local choice
-  while true; do
-    echo ""
-    echo "编辑节点"
-    echo "1. HTTPS"
-    echo "2. SS"
-    echo "3. 返回"
-    printf "请选择 [1-3]: "
-    read -r choice || return 0
-    case "$choice" in
-      1) ( edit_https_node ) || echo "编辑未完成，看上面错误。" ;;
-      2) ( edit_ss_node ) || echo "编辑未完成，看上面错误。" ;;
-      3) return 0 ;;
-      *) echo "输入不对，请输入 1-3" ;;
-    esac
-  done
-}
-
-menu_uninstall_node() {
-  local choice
-  while true; do
-    echo ""
-    echo "卸载节点（保留 mx 命令）"
-    echo "1. HTTPS"
-    echo "2. SS"
-    echo "3. 全部节点"
-    echo "4. 返回"
-    printf "请选择 [1-4]: "
-    read -r choice || return 0
-    case "$choice" in
-      1) ( uninstall_https_node ) || echo "卸载未完成，看上面错误。" ;;
-      2) ( uninstall_ss_node ) || echo "卸载未完成，看上面错误。" ;;
-      3) ( uninstall_all_nodes ) || echo "卸载未完成，看上面错误。" ;;
-      4) return 0 ;;
-      *) echo "输入不对，请输入 1-4" ;;
-    esac
-  done
-}
-
-# 更新：脚本本身（本地 mx 命令）+ mx-core 核心一起换最新，
-# 已装的 HTTPS/SS 服务强制重启并验证；凭据/端口/域名/链接不变
-# （不动 env 配置）。没装任何节点先提示安装。
+# 更新（菜单 7 / update 参数）：脚本本身（本地 mx 命令）+
+# mx-core 核心一起换最新，停删旧 SS 等已移除协议残留，
+# MX-HTTPS 服务强制重启并验证；凭据/端口/域名/链接不变
+# （不动 env 配置）。只有旧 SS、没装 MX-HTTPS 时也允许更新：
+# 清理完旧残留后提示先装 MX-HTTPS。
 update_all() {
   local rc=0
-  if ! https_installed && ! ss_installed; then
+  if ! https_installed && [ ! -f "$LEGACY_SS_ENV" ]; then
     echo "还没安装节点，请先选「安装节点」安装，再更新。"
     return 1
   fi
   command -v curl >/dev/null 2>&1 || install_deps
-  [ -n "$TMP" ] || TMP=$(mktemp -d)
+  # 清掉本进程先前操作留下的 TMP/sha 缓存：旧 sha256sums
+  # 会让 download_core 拿旧校验值比新核心，更新必失败/装旧版。
+  if [ -n "$TMP" ]; then
+    rm -f "$TMP/sha256sums.txt" "$TMP"/mx-core-linux-amd64 "$TMP"/mx-core-linux-arm64 2>/dev/null || true
+  else
+    TMP=$(mktemp -d)
+  fi
   echo "正在下载最新核心…"
   if ! download_core "MX" "$BIN"; then
     echo "更新失败：最新核心下载或校验失败，已装节点不受影响，凭据不变。"
     return 1
   fi
-  # SS 与 HTTPS 共用同一 mx-core；路径被改成不同时同步一份过去
-  if [ "$SS_BIN" != "$BIN" ]; then
-    mkdir -p "$(dirname "$SS_BIN")"
-    install -m 755 "$BIN" "$SS_BIN" || rc=1
-  fi
+  # 停删旧 SS 等已移除协议残留（mx-ss 服务/ss.env/旧二进制；
+  # 核心 mx-core 本身有护栏不删）。在重启 MX-HTTPS 之前做，
+  # 旧服务占的端口先释放。
+  cleanup_legacy_all
   echo "正在更新脚本…"
   mkdir -p "$(dirname "$SHORTCUT")" 2>/dev/null || true
-  if curl -fsSL https://raw.githubusercontent.com/bestmiao/mx/main/server/install-mx.sh \
+  if curl -fsSL --connect-timeout 15 --retry 3 --retry-delay 2 --max-time 60 \
+       https://raw.githubusercontent.com/bestmiao/mx/main/server/install-mx.sh \
        -o "$SHORTCUT.tmp" 2>/dev/null \
      && head -1 "$SHORTCUT.tmp" | grep -q '^#!/bin/bash' \
      && bash -n "$SHORTCUT.tmp" 2>/dev/null \
@@ -1421,9 +1094,26 @@ update_all() {
     echo "警告：脚本更新失败（拉取或校验失败），核心已更新，节点不受影响。"
     rc=1
   fi
-  echo "正在重启已装服务…"
-  https_installed && { restart_verify "$SVC" HTTPS || rc=1; }
-  ss_installed && { restart_verify "$SS_SVC" SS || rc=1; }
+  # 更新顺带开 BBR + 调 socket/TCP 缓冲（enable_bbr 内含
+  # fix_mtu 与 tune_socket_buffers），失败不中断更新。
+  enable_bbr || echo "警告：BBR/缓冲调优未完全成功，节点不受影响。"
+  if https_installed; then
+    echo "正在重启 MX-HTTPS 服务…"
+    restart_verify "$SVC" MX-HTTPS || rc=1
+  else
+    echo "旧 SS 残留已清理；还没装 MX-HTTPS 节点，请选「安装节点」安装。"
+    rc=1
+  fi
+  # 版本证据：核心 version 子命令 + sha256 前 12 位，
+  # 一眼确认真换上了新核心（旧核心无 version 时只打 sha）。
+  local core_ver core_sha
+  core_ver=$("$BIN" version 2>/dev/null || echo "未知（旧核心）")
+  if command -v sha256sum >/dev/null 2>&1; then
+    core_sha=$(sha256sum "$BIN" 2>/dev/null | awk '{ print substr($1, 1, 12) }')
+  else
+    core_sha=$(openssl dgst -sha256 "$BIN" 2>/dev/null | awk '{ print substr($NF, 1, 12) }')
+  fi
+  echo "核心版本：$core_ver（sha256:${core_sha:-未知}…）"
   if [ "$rc" = 0 ]; then
     echo "更新完成：脚本和核心已是最新，凭据/端口/域名/链接不变。"
   else
@@ -1436,7 +1126,7 @@ menu() {
   local choice
   while true; do
     echo ""
-    echo "MX 节点管理"
+    echo "MX 节点管理（协议：MX-HTTPS）"
     echo "1. 安装节点"
     echo "2. 查看节点"
     echo "3. 编辑节点"
@@ -1448,10 +1138,11 @@ menu() {
     printf "请选择 [1-8]: "
     read -r choice || exit 0
     case "$choice" in
-      1) menu_install ;;
-      2) menu_show ;;
-      3) menu_edit ;;
-      4) menu_uninstall_node ;;
+      1) ( DOMAIN="" PORT="" USER_NAME="" PASS="" EMAIL="" NAME=""; install_https_node ) \
+           || echo "安装未完成，看上面错误；改好后重新选 1。" ;;
+      2) show_https_node ;;
+      3) ( edit_https_node ) || echo "编辑未完成，看上面错误。" ;;
+      4) ( uninstall_https_node ) || echo "卸载未完成，看上面错误。" ;;
       5) # 全部卸载成功后 mx 命令已删，直接退出脚本；取消则回菜单
          if ( uninstall_full ); then exit 0; fi ;;
       6) ( enable_bbr ) || echo "开启BBR失败，看上面错误。" ;;
@@ -1465,13 +1156,13 @@ menu() {
 usage() {
   echo "用法："
   echo "  bash install-mx.sh            进编号菜单（安装后输入 mx 进菜单，旧 px/mxpx 也可）"
-  echo "  bash install-mx.sh --proto mx|ss|all [--domain 域名] [--port 端口] [--user 账号] [--pass 密码] [--email 邮箱] [--name 节点名]"
-  echo "      mx=HTTPS（旧 px/mxpx 同 mx）；ss=SS（--pass 为 PSK）；all=全部安装"
-  echo "  bash install-mx.sh update     更新脚本+核心并重启已装服务（凭据/链接不变）"
+  echo "  bash install-mx.sh --proto mx [--domain 域名] [--port 端口] [--user 账号] [--pass 密码] [--email 邮箱] [--name 节点名]"
+  echo "      mx=MX-HTTPS（旧 px/mxpx/https 同 mx）；SS 已移除，--proto ss/all 直接报错"
+  echo "  bash install-mx.sh update     更新脚本+核心、停删旧 SS 残留并重启 MX-HTTPS 服务（凭据/链接不变）"
   echo "  bash install-mx.sh uninstall [mx|ss|vless]"
-  echo "      mx=只卸载 HTTPS 节点、ss=只卸载 SS 节点（均保留 mx 命令）；"
-  echo "      vless=只清理旧版服务残留；不带参数=全部卸载，连 mx 命令一起删"
-  echo "默认端口：HTTPS $MX_DEFAULT_PORT（TCP+UDP，混淆 QUIC 跳跃 UDP 30000-30099）；SS $SS_DEFAULT_PORT（TCP+UDP 跳跃 $SS_UDP_BASE-$((SS_UDP_BASE + SS_UDP_HOP - 1))，UDP 只回应能证明 PSK 的包）"
+  echo "      mx=卸载 MX-HTTPS 节点并清理旧 SS 残留（保留 mx 命令）；"
+  echo "      ss/vless=只清理对应旧版服务残留；不带参数=全部卸载，连 mx 命令一起删"
+  echo "默认端口：MX-HTTPS $MX_DEFAULT_PORT（TCP+UDP 真 HTTP/3，混淆 QUIC 跳跃 UDP 30000-30099，双栈监听）"
 }
 
 ARG_COUNT=$#
@@ -1483,9 +1174,8 @@ if [ "$ARG_COUNT" -ge 1 ] && [ "$1" = "uninstall" ]; then
   case "${2:-}" in
     ""|all) uninstall_full ;;
     mx|px|mxpx|https) uninstall_https_node ;;
-    ss) uninstall_ss_node ;;
-    vless) uninstall_legacy ;;
-    *) usage >&2; die "未知协议 ${2:-}（mx/ss 只卸对应节点保留 mx 命令；不带参数全部卸载；vless 仅清旧残留）" ;;
+    ss|vless) uninstall_legacy "$2" ;;
+    *) usage >&2; die "未知协议 ${2:-}（mx 卸节点保留 mx 命令；ss/vless 仅清旧残留；不带参数全部卸载）" ;;
   esac
   exit 0
 fi
@@ -1495,7 +1185,7 @@ PROTO=mx DOMAIN="" PORT="" USER_NAME="" PASS="" EMAIL="" NAME=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --dest|--sni)
-      die "旧协议已移除，$1 不再支持（只剩 HTTPS + SS）" ;;
+      die "旧协议已移除，$1 不再支持（只剩 MX-HTTPS）" ;;
     --proto|--domain|--port|--user|--pass|--email|--name)
       [ $# -ge 2 ] || die "参数 $1 缺少值"
       case "$1" in
@@ -1512,19 +1202,14 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$PROTO" in
-  px|mxpx|https) PROTO=mx ;;
-  mx|ss|all) ;;
-  vless) usage >&2; die "旧协议已移除，只剩 HTTPS + SS（--proto mx|ss|all，旧 px/mxpx 同 mx）；清旧残留用 uninstall vless" ;;
-  *) usage >&2; die "未知协议 $PROTO（--proto mx|ss|all，旧 px/mxpx 同 mx）" ;;
+  px|mxpx|https|mx) PROTO=mx ;;
+  ss|all|vless) usage >&2; die "SS 已移除，只剩 MX-HTTPS（--proto mx，旧 px/mxpx/https 同 mx）；清旧残留用 uninstall ss" ;;
+  *) usage >&2; die "未知协议 $PROTO（只剩 MX-HTTPS，--proto mx，旧 px/mxpx/https 同 mx）" ;;
 esac
 
-# 无参数进编号菜单；带参数直接安装
+# 无参数进编号菜单；带参数直接安装 MX-HTTPS
 if [ "$ARG_COUNT" -eq 0 ]; then
   menu
 else
-  case "$PROTO" in
-    mx) install_https_node ;;
-    ss) install_ss_node ;;
-    all) install_all ;;
-  esac
+  install_https_node
 fi

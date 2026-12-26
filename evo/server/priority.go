@@ -6,7 +6,7 @@ package httpsserver
 // 做法：每个会话一个 gameGate——
 //   - UDP 写包先登记（pending/last），不排队、不限速；
 //   - TCP 大写（>1400B）切成 16KiB 分片逐片发，每片发前若
-//     有 UDP 正在发就短暂让路（上限 3ms，防 UDP 卡死时
+//     有 UDP 正在发就短暂让路（上限 1ms，防 UDP 卡死时
 //     TCP 饿死）；
 //   - 同时在途的 TCP 分片最多 2 片（32KiB），其余在本地
 //     等，不进 yamux/内核发送队列堵 UDP；
@@ -17,6 +17,7 @@ package httpsserver
 import (
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,19 +25,49 @@ import (
 
 const (
 	gameSmallWrite = 1400
-	gameFragment   = 16384
-	gameBulkSlots  = 8
-	gameYieldMax   = 3 * time.Millisecond
-	gameBulkRate   = 24 << 20 // bytes/s cap while sustained game UDP active
-	gameActiveFor  = 2 * time.Second
+	// 16383 (0x3FFF): a 16384 fragment would split into a
+	// full chunk plus a 1-byte tail chunk.
+	gameFragment  = 16383
+	gameBulkSlots = 32
+	// gameFrameMax caps one yamux frame at 64KiB even with
+	// no UDP to protect: a 256KiB relay write became one
+	// FIFO frame head-of-line blocking every other stream
+	// on the carrier (video segments vs thumbnails/game).
+	gameFrameMax = 64 * 1024
+	// gameSemWait bounds waiting for a bulk slot. The slot
+	// is held across the write, so an unbounded wait let a
+	// few slow carriers starve every other bulk stream;
+	// on timeout the fragment writes without a slot.
+	gameSemWait   = 25 * time.Millisecond
+	gameYieldMax  = 1 * time.Millisecond
+	gameBulkRate  = 24 << 20 // bytes/s cap while sustained game UDP active
+	gameActiveFor = 2 * time.Second
+	// Pacing sleeps in batches: only once the accumulated
+	// schedule debt reaches gamePaceBatch (~10.7ms at
+	// gameBulkRate) does a writer actually sleep, instead of
+	// a sub-millisecond Sleep per fragment (Windows timer
+	// granularity turned those into ~15ms stalls).
+	gamePaceBatch     = 256 << 10
+	gamePaceBatchWait = time.Duration(gamePaceBatch) * time.Second / gameBulkRate
+	// sustainedUDP threshold (packets in the 1s window).
+	// 30 pps still catches game/voice easily while video
+	// QUIC bursts trip it far less often than the old 12.
+	gameSustainedPPS = 30
+	// gameSmallUDP caps the packet size counted as game/voice
+	// UDP. Video QUIC datagrams are ~1200B+ at hundreds of pps:
+	// counting them made sustainedUDP fire during plain video
+	// playback, fragmenting/pacing the very TCP the browser
+	// fell back to (732Kbps collapse). Only small packets
+	// (game input/state, voice) engage the gate.
+	gameSmallUDP = 600
 )
 
 type gameGate struct {
-	pending  atomic.Int32
-	lastUDP  atomic.Int64 // unix nano
-	sem      chan struct{}
-	paceMu   sync.Mutex
-	nextBulk time.Time
+	pending     atomic.Int32
+	lastUDP     atomic.Int64 // unix nano
+	sem         chan struct{}
+	paceMu      sync.Mutex
+	nextBulk    time.Time
 	udpWinStart atomic.Int64
 	udpWinCount atomic.Int32
 }
@@ -50,37 +81,43 @@ func newGameGateSlots(slots int) *gameGate {
 	return &gameGate{sem: make(chan struct{}, slots)}
 }
 
-// udpStart/udpEnd bracket one UDP packet write.
-func (g *gameGate) udpStart() {
+// udpStart/udpEnd bracket one UDP packet write of size bytes.
+func (g *gameGate) udpStart(size int) {
 	if g == nil {
 		return
 	}
 	g.pending.Add(1)
-	g.markUDP()
+	g.markUDP(size)
 }
 
 func (g *gameGate) udpEnd() {
 	if g == nil {
 		return
 	}
-	g.lastUDP.Store(time.Now().UnixNano())
+	// No lastUDP store here: markUDP already stamped small
+	// packets, and stamping every packet would let large
+	// video-QUIC datagrams keep the gate "active".
 	g.pending.Add(-1)
 }
 
 // noteUDP records UDP activity without a bracketed write
 // (server side: a game packet just arrived / a reply is due).
-func (g *gameGate) noteUDP() {
+func (g *gameGate) noteUDP(size int) {
 	if g != nil {
-		g.markUDP()
+		g.markUDP(size)
 	}
 }
 
-
-// markUDP records one UDP packet. Pacing only engages for
-// sustained UDP (game/voice: many packets per second); a few
-// DNS/web-QUIC packets during page load must not cap video
-// downloads (that was the ppf thumbnail/video slowness).
-func (g *gameGate) markUDP() {
+// markUDP records one UDP packet of size bytes. Only small
+// packets (<= gameSmallUDP: game/voice) count: large QUIC
+// video datagrams must neither engage pacing/fragmentation
+// nor keep udpRecentlyActive hot. Pacing only engages for
+// sustained small UDP (many packets per second); a few
+// DNS packets during page load must not cap downloads.
+func (g *gameGate) markUDP(size int) {
+	if size > gameSmallUDP {
+		return
+	}
 	now := time.Now()
 	g.lastUDP.Store(now.UnixNano())
 	start := g.udpWinStart.Load()
@@ -93,7 +130,7 @@ func (g *gameGate) markUDP() {
 	g.udpWinCount.Add(1)
 }
 
-// sustainedUDP reports game-like UDP: >=12 packets in the
+// sustainedUDP reports game-like UDP: >=30 packets in the
 // current 1s window and activity within gameActiveFor.
 func (g *gameGate) sustainedUDP() bool {
 	if g == nil {
@@ -106,18 +143,21 @@ func (g *gameGate) sustainedUDP() bool {
 	if time.Now().UnixNano()-g.udpWinStart.Load() > int64(2*time.Second) {
 		return false
 	}
-	return g.udpWinCount.Load() >= 12
+	return g.udpWinCount.Load() >= gameSustainedPPS
 }
 
 // yieldToUDP briefly holds a bulk fragment while a UDP packet
 // is being written, so the packet enters the send queue first.
+// Spin with Gosched instead of Sleep polling: a 100us Sleep
+// rounds up to the OS timer granularity (~15ms on Windows),
+// stalling every fragment behind a video-QUIC packet.
 func (g *gameGate) yieldToUDP() {
 	if g == nil || g.pending.Load() == 0 {
 		return
 	}
 	deadline := time.Now().Add(gameYieldMax)
 	for g.pending.Load() > 0 && time.Now().Before(deadline) {
-		time.Sleep(100 * time.Microsecond)
+		runtime.Gosched()
 	}
 }
 
@@ -150,16 +190,29 @@ func (g *gameGate) paceBulkFor(n int, peer *gameGate) {
 		return
 	}
 	interval := time.Duration(int64(n) * int64(time.Second) / gameBulkRate)
+	// Batched token bucket: the debt lives in the nextBulk
+	// virtual schedule. A writer whose slot starts within
+	// one batch (256KiB of debt, ~10.7ms) is released
+	// without sleeping and the debt stays on the schedule,
+	// so the next writers keep accumulating it; only a slot
+	// further out than a full batch sleeps, once, until its
+	// start. Clearing the debt on every sub-batch release
+	// would let each 16KiB fragment reset the clock and the
+	// rate cap would never engage. Accounting happens under
+	// paceMu (concurrent writers each reserve a distinct
+	// future slot, so the aggregate cap holds regardless of
+	// writer count); the sleep itself is outside the lock.
 	g.paceMu.Lock()
 	now := time.Now()
 	start := g.nextBulk
 	if start.Before(now) {
-		start = now
+		start = now // idle: forgive stale debt, hoard no credit
 	}
 	g.nextBulk = start.Add(interval)
+	wait := start.Sub(now)
 	g.paceMu.Unlock()
-	if d := time.Until(start); d > 0 {
-		time.Sleep(d)
+	if wait > gamePaceBatchWait {
+		time.Sleep(wait)
 	}
 }
 
@@ -173,11 +226,32 @@ type bulkWriter struct {
 	mu    sync.Mutex
 }
 
+// udpRecentlyActive reports game/web UDP within the
+// activity window; fragmentation exists only to let such
+// packets jump the queue.
+func (g *gameGate) udpRecentlyActive() bool {
+	if g == nil {
+		return false
+	}
+	if g.pending.Load() > 0 {
+		return true
+	}
+	last := g.lastUDP.Load()
+	return last != 0 && time.Since(time.Unix(0, last)) <= gameActiveFor
+}
+
 func (b *bulkWriter) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if len(p) <= gameSmallWrite || b.gate == nil {
 		return b.w.Write(p)
+	}
+	if !b.gate.udpRecentlyActive() && !b.extra.udpRecentlyActive() {
+		// No UDP to protect: no pacing/semaphore, but still
+		// cap each write at gameFrameMax so one relay chunk
+		// cannot become a giant yamux frame blocking the
+		// carrier's other streams head-of-line.
+		return gameWriteFragmented(b.w, p, gameFrameMax)
 	}
 	total := 0
 	for total < len(p) {
@@ -187,7 +261,6 @@ func (b *bulkWriter) Write(p []byte) (int, error) {
 		}
 		b.gate.yieldToUDP()
 		b.extra.yieldToUDP()
-		b.gate.sem <- struct{}{}
 		// Pace on the extra (global) gate's schedule when set,
 		// but trigger on UDP activity from either gate: H3
 		// game UDP registers on the classic gate while bulk
@@ -197,8 +270,11 @@ func (b *bulkWriter) Write(p []byte) (int, error) {
 			sched = b.extra
 		}
 		sched.paceBulkFor(len(chunk), b.gate)
+		held := b.gate.acquireBulk()
 		n, err := gameWriteFull(b.w, chunk)
-		<-b.gate.sem
+		if held {
+			<-b.gate.sem
+		}
 		total += n
 		if err != nil {
 			return total, err
@@ -214,6 +290,48 @@ func gameWriteFull(w io.Writer, p []byte) (int, error) {
 	total := 0
 	for total < len(p) {
 		n, err := w.Write(p[total:])
+		total += n
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			return total, io.ErrShortWrite
+		}
+	}
+	return total, nil
+}
+
+// acquireBulk takes a bulk slot, waiting at most gameSemWait.
+// Pacing happens before this call, never while holding a slot:
+// a pacing sleep under the semaphore starved other streams.
+// false means write without a slot rather than block forever
+// behind slow carriers.
+func (g *gameGate) acquireBulk() bool {
+	select {
+	case g.sem <- struct{}{}:
+		return true
+	default:
+	}
+	t := time.NewTimer(gameSemWait)
+	defer t.Stop()
+	select {
+	case g.sem <- struct{}{}:
+		return true
+	case <-t.C:
+		return false
+	}
+}
+
+// gameWriteFragmented writes p in fragments of at most max
+// bytes (one yamux frame each on a mux stream).
+func gameWriteFragmented(w io.Writer, p []byte, max int) (int, error) {
+	total := 0
+	for total < len(p) {
+		chunk := p[total:]
+		if len(chunk) > max {
+			chunk = chunk[:max]
+		}
+		n, err := gameWriteFull(w, chunk)
 		total += n
 		if err != nil {
 			return total, err
@@ -277,9 +395,60 @@ func (g *gameGate) wrapUDP(c net.Conn) net.Conn {
 }
 
 func (c *udpPriorityConn) Write(p []byte) (int, error) {
-	c.gate.udpStart()
-	defer c.gate.udpEnd()
+	// p may be a batch of legacy UDP frames merged into one
+	// Write (64KiB coalescing): register each frame's own
+	// size, or a batch of small game packets would look like
+	// one huge video datagram and never engage the gate.
+	frames := 0
+	for rest := p; len(rest) > 0; {
+		n := legacyUDPFrameLen(rest)
+		if n <= 0 || n > len(rest) {
+			break
+		}
+		c.gate.udpStart(n)
+		frames++
+		rest = rest[n:]
+	}
+	if frames == 0 {
+		c.gate.udpStart(len(p))
+		frames = 1
+	}
+	defer func() {
+		for i := 0; i < frames; i++ {
+			c.gate.udpEnd()
+		}
+	}()
 	return c.Conn.Write(p)
+}
+
+// legacyUDPFrameLen returns the length of the first legacy
+// UDP frame in buf (u32 session, u8 addrType, addr, u16 port,
+// u16 payloadLen, payload), or -1 when buf does not hold a
+// whole valid frame header.
+func legacyUDPFrameLen(buf []byte) int {
+	if len(buf) < 5 {
+		return -1
+	}
+	off := 5
+	switch buf[4] {
+	case 0: // keepalive
+	case 1: // IPv4
+		off += 4
+	case 4: // IPv6
+		off += 16
+	case 3: // domain
+		if len(buf) < 6 {
+			return -1
+		}
+		off += 1 + int(buf[5])
+	default:
+		return -1
+	}
+	if len(buf) < off+4 {
+		return -1
+	}
+	payloadLen := int(buf[off+2])<<8 | int(buf[off+3])
+	return off + 4 + payloadLen
 }
 
 func (c *udpPriorityConn) CloseWrite() error {

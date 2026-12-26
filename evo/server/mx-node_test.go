@@ -16,6 +16,21 @@ import (
 // 与 server/px-node_test.go 同一套审计回归测试：evo 版
 // px-node.go 与现网版共用这部分逻辑，两边都要覆盖。
 
+// waitActiveConnsZero 等上一用例的后台 handler goroutine
+// 收尾（release 归还名额）再改 sem/nodeUser/allowPrivate
+// 等全局量，否则与仍在跑的 handler 数据竞争（-race 报
+// sem 重赋值 vs release 读取）。activeConns 本就是为此留的。
+func waitActiveConnsZero(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for activeConns.Load() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("activeConns = %d, want 0 before mutating globals", activeConns.Load())
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
 func TestIPAllowed(t *testing.T) {
 	oldAllow := *allowPrivate
 	*allowPrivate = false
@@ -87,6 +102,7 @@ func TestParseTargetPort(t *testing.T) {
 // absolute-form 转发必须剥掉认证头和转发头：Authorization 可能
 // 是节点凭据的备用写法，X-Forwarded-For 会泄露客户端真实 IP。
 func TestAbsoluteFormStripsAuthAndForwarded(t *testing.T) {
+	waitActiveConnsZero(t)
 	var got http.Header
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got = r.Header.Clone()

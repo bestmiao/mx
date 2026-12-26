@@ -50,7 +50,7 @@ func newH3Server(baseTLS *tls.Config) *http3.Server {
 // 绑定失败同步返回 error（调用方 fatal，与 QUIC 全部监听失败
 // 一致）；Serve 之后出错只打日志，不拖垮 TCP 服务。
 func startH3(baseTLS *tls.Config) error {
-	pc, err := net.ListenPacket("udp", *h3ListenAddr)
+	pc, err := listenPacketUDP(*h3ListenAddr)
 	if err != nil {
 		return err
 	}

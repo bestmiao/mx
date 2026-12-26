@@ -217,9 +217,16 @@ func quicServerConfig() *quic.Config {
 // 隐藏 *net.UDPConn，quic-go 走通用 PacketConn 路径（无
 // GSO/ECN/OOB），换取线缆无 QUIC 特征。
 func startQUICListener(addr string, baseTLS *tls.Config) (*quic.Listener, error) {
-	pc, err := net.ListenPacket("udp", addr)
+	pc, err := listenPacketUDP(addr)
 	if err != nil {
 		return nil, err
+	}
+	// Same 4MiB socket buffers as H3/session sockets: QUIC
+	// bursts overflow the default kernel UDP receive buffer
+	// and dropped packets read as game-flow loss.
+	if uc, ok := pc.(*net.UDPConn); ok {
+		uc.SetReadBuffer(4 << 20)
+		uc.SetWriteBuffer(4 << 20)
 	}
 	transport := &quic.Transport{
 		Conn: mxevo.NewObfsPacketConn(pc, nodeUser, nodePass),
