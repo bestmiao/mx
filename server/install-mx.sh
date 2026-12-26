@@ -23,7 +23,7 @@
 #   bash install-mx.sh uninstall [mx|ss|vless]
 #       （mx=卸载 MX-HTTPS 节点，保留 mx 命令；ss/vless=只清理
 #       对应旧版服务残留；不带参数=全部卸载，连 mx 命令一起删；
-#       REALITY 卸载用 reality 脚本）
+#       REALITY 卸载用 sb 脚本）
 # 默认端口 443（TCP + UDP 真 HTTP/3，混淆 QUIC 跳跃
 #   UDP 30000-30099），双栈监听，纯 IPv6 可用。装时避开已装
 #   REALITY 的端口（读 reality.env）与伪装站本机端口 8444。
@@ -1004,7 +1004,7 @@ uninstall_legacy() { # ss|vless
 # 卸载脚本/全部卸载：只删 MX-HTTPS（服务/配置/mx 命令/旧协议
 # 残留）。已装 MX-REALITY 时它的服务、reality.env/reality.json、
 # sing-box、mx-core（伪装站在用）、同域名证书、ACME webroot 与
-# 系统调优全部保留，REALITY 由 reality 脚本自己管。确认回车
+# 系统调优全部保留，REALITY 由 sb 脚本自己管。确认回车
 # =是；取消返回 1。
 uninstall_full() {
   local d domains="" f ans cron_now reality_domain=""
@@ -1014,7 +1014,7 @@ uninstall_full() {
       die "目录异常（$d），拒绝卸载删除" ;;
     esac
   done
-  printf '将全部卸载 MX-HTTPS：节点、旧版协议残留（含旧 SS 服务）、配置、mx/px/mxpx 命令全部删除（MX-REALITY 不受影响，由 reality 脚本管理），确认？[Y/n] '
+  printf '将全部卸载 MX-HTTPS：节点、旧版协议残留（含旧 SS 服务）、配置、mx/px/mxpx 命令全部删除（MX-REALITY 不受影响，由 sb 脚本管理），确认？[Y/n] '
   read -r ans || ans=""
   case "$ans" in n|N|no|NO|No) echo "已取消。"; return 1 ;; esac
 
@@ -1086,7 +1086,7 @@ net.ipv4.tcp_wmem = 4096 65536 16777216" ]; then
     fi
   fi
 
-  echo "已全部卸载 MX-HTTPS：服务、配置、mx/px/mxpx 命令、旧版协议残留（含旧 SS 服务）已删除。MX-REALITY 不受影响（由 reality 脚本管理）。"
+  echo "已全部卸载 MX-HTTPS：服务、配置、mx/px/mxpx 命令、旧版协议残留（含旧 SS 服务）已删除。MX-REALITY 不受影响（由 sb 脚本管理）。"
 }
 
 # 更新（菜单 7 / update 参数）：脚本本身（本地 mx 命令）+
@@ -1094,12 +1094,12 @@ net.ipv4.tcp_wmem = 4096 65536 16777216" ]; then
 # MX-HTTPS 服务强制重启并验证；凭据/端口/域名/链接不变
 # （不动 env 配置）。MX-REALITY 不更新、不重启（reality
 # 脚本管；mx-core 二进制换新后伪装站旧进程继续跑，
-# 下次 reality 更新/重启时用新核心）。
+# 下次 sb 更新/重启时用新核心）。
 update_all() {
   local rc=0
   if ! https_installed && [ ! -f "$LEGACY_SS_ENV" ]; then
     if reality_installed; then
-      echo "MX-HTTPS 还没安装（只有 MX-REALITY，请用 reality 命令更新它）；先选 1 安装MX-HTTPS，再更新。"
+      echo "MX-HTTPS 还没安装（只有 MX-REALITY，请用 sb 命令更新它）；先选 1 安装MX-HTTPS，再更新。"
     else
       echo "还没安装节点，请先选 1 安装MX-HTTPS，再更新。"
     fi
@@ -1175,7 +1175,7 @@ menu() {
     echo "4. 卸载节点（保留 mx 命令）"
     echo "5. 卸载脚本/全部卸载（连 mx 命令一起删，REALITY 不受影响）"
     echo "6. 开启BBR"
-    echo "7. 更新"
+    echo "7. 更新（内核+脚本）"
     echo "8. 退出脚本"
     printf "请选择 [1-8]: "
     read -r choice || exit 0
@@ -1215,7 +1215,7 @@ if [ "$ARG_COUNT" -ge 1 ] && [ "$1" = "uninstall" ]; then
   case "${2:-}" in
     ""|all) uninstall_full ;;
     mx|px|mxpx|https) uninstall_https_node ;;
-    reality) die "MX-REALITY 由单独脚本管理：输入 reality 进菜单卸载，或跑 install-reality.sh uninstall reality" ;;
+    reality) die "MX-REALITY 由单独脚本管理：输入 sb 进菜单卸载，或跑 install-reality.sh uninstall reality" ;;
     ss|vless) uninstall_legacy "$2" ;;
     *) usage >&2; die "未知协议 ${2:-}（mx 卸节点保留 mx 命令；ss/vless 仅清旧残留；不带参数全部卸载）" ;;
   esac

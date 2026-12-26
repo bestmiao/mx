@@ -11,7 +11,7 @@
 #
 # 清理范围（只动 MX-REALITY 自己装的东西，用户其他文件/服务不动）：
 #   服务 mx-reality（sing-box）与 mx-decoy（伪装站）、
-#   sing-box 二进制、reality.env / reality.json、reality 命令；
+#   sing-box 二进制、reality.env / reality.json、sb 命令；
 #   MX-HTTPS 不在时再清共用项：mx-core、配置目录
 #   /usr/local/etc/px-node、节点域名证书、ACME webroot、
 #   Alpine certbot 续期 cron 行、MTU 配置与 dhcpcd
@@ -22,7 +22,8 @@ BIN=${MX_BIN:-/usr/local/bin/mx-core}
 SB_BIN=${MX_SB_BIN:-/usr/local/bin/sing-box}
 CFG_DIR=${MX_CFG_DIR:-${PX_CFG_DIR:-/usr/local/etc/px-node}}
 ACME_WEBROOT=${MX_ACME_WEBROOT:-${PX_ACME_WEBROOT:-/var/www/acme}}
-SHORTCUT=${MX_REALITY_SHORTCUT:-/usr/local/bin/reality}
+SHORTCUT=${MX_REALITY_SHORTCUT:-/usr/local/bin/sb}
+SHORTCUT_OLD=${MX_REALITY_SHORTCUT_OLD:-/usr/local/bin/reality}
 BBR_CONF=${MX_BBR_CONF:-${PX_BBR_CONF:-/etc/sysctl.d/99-bbr.conf}}
 MTU_CONF=${MX_MTU_CONF:-${PX_MTU_CONF:-/etc/sysctl.d/99-px-mtu.conf}}
 MX_SYSCTL_CONF=${MX_SYSCTL_CONF:-/etc/sysctl.d/99-mx.conf}
@@ -46,7 +47,7 @@ for d in "$CFG_DIR" "$ACME_WEBROOT"; do
 done
 
 if [ "${1:-}" != "-y" ] && [ "${1:-}" != "--yes" ] && [ "${MX_UNINSTALL_YES:-}" != "1" ]; then
-  printf '将全部卸载 MX-REALITY（节点、sing-box 内核、配置、reality 命令全删；MX-HTTPS 不受影响），确认？[Y/n] '
+  printf '将全部卸载 MX-REALITY（节点、sing-box 内核、配置、sb 命令全删；MX-HTTPS 不受影响），确认？[Y/n] '
   read -r ans || ans=""
   case "$ans" in n|N|no|NO) echo "已取消。"; exit 0 ;; esac
 fi
@@ -89,6 +90,11 @@ command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload >/dev/null 2>&1 
 # 二进制、配置、命令（mx-core 是 MX-HTTPS 在用的共用二进制，
 # 它还在就不删；配置目录同理只删自己的文件）
 rm -f "$SB_BIN" "$SHORTCUT"
+# 旧快捷键 reality 一并清（确认是本脚本装的才删）
+if [ -n "${SHORTCUT_OLD:-}" ] && [ "$SHORTCUT_OLD" != "$SHORTCUT" ] \
+   && [ -f "$SHORTCUT_OLD" ] && grep -q 'MX-REALITY' "$SHORTCUT_OLD" 2>/dev/null; then
+  rm -f "$SHORTCUT_OLD"
+fi
 if [ "$HTTPS_INSTALLED" = 1 ]; then
   rm -f "$CFG_DIR/reality.env" "$CFG_DIR/reality.json"
 else
@@ -145,4 +151,4 @@ net.ipv4.tcp_wmem = 4096 65536 16777216" ]; then
   fi
 fi
 
-echo "MX-REALITY 已全部卸载干净：服务、sing-box 内核、配置、reality 命令已删除。MX-HTTPS 不受影响（由 mx 脚本管理）。"
+echo "MX-REALITY 已全部卸载干净：服务、sing-box 内核、配置、sb 命令已删除。MX-HTTPS 不受影响（由 mx 脚本管理）。"

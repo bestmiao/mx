@@ -3,7 +3,7 @@
 # 服务残留（仅清理）。MX-REALITY 是单独脚本
 # （install-reality.sh / uninstall-reality.sh，命令 reality），
 # 本脚本不碰它的服务（mx-reality/mx-decoy）、sing-box、
-# reality.env/reality.json 与 reality 命令；REALITY 还在时
+# reality.env/reality.json 与 sb 命令；REALITY 还在时
 # 共用的 mx-core、同域名证书、配置目录、ACME webroot 与系统
 # 调优也保留。
 # 一键运行：
@@ -162,4 +162,4 @@ net.ipv4.tcp_wmem = 4096 65536 16777216" ]; then
   fi
 fi
 
-echo "MX-HTTPS 已全部卸载干净：服务、配置、mx/px/mxpx 命令、旧版协议残留（含旧 SS 服务）已删除。MX-REALITY 不受影响（由 reality 脚本管理）。"
+echo "MX-HTTPS 已全部卸载干净：服务、配置、mx/px/mxpx 命令、旧版协议残留（含旧 SS 服务）已删除。MX-REALITY 不受影响（由 sb 脚本管理）。"
