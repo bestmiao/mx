@@ -1,7 +1,9 @@
-// mx-core: MX 内核单二进制，只留 MX-HTTPS 一个协议
-// （显示名 MX-HTTPS，节点链接前缀仍 https://）。
+// mx-core: MX 内核单二进制。MX-HTTPS 自研协议（链接前缀
+// https://）+ MX-REALITY 的自己伪装站 decoy（REALITY 本体
+// 用 sing-box 内核，脚本安装；decoy 只监听本机作其 dest）。
 //
 //	mx-core https   -listen :443 ...  MX-HTTPS 节点
+//	mx-core decoy   -listen 127.0.0.1:8444 -domain ... -cert ... -key ...
 //	mx-core version                   打印核心版本
 //
 // 旧部署兼容：无子命令时按程序名判定（px-node-server/https
@@ -21,7 +23,7 @@ import (
 
 // version is the core release version; override at build
 // time with -ldflags "-X main.version=vX.Y.Z".
-var version = "v1.8.22"
+var version = "v1.8.23"
 
 func main() {
 	args := os.Args[1:]
@@ -33,8 +35,11 @@ func main() {
 		case "https":
 			httpsserver.Run(args[1:])
 			return
+		case "decoy":
+			httpsserver.RunDecoy(args[1:])
+			return
 		default:
-			fmt.Fprintln(os.Stderr, "usage: mx-core https|version [flags]  (MX-HTTPS)")
+			fmt.Fprintln(os.Stderr, "usage: mx-core https|decoy|version [flags]")
 			os.Exit(2)
 		}
 	}
@@ -44,7 +49,7 @@ func main() {
 	case strings.Contains(base, "px-node"), strings.Contains(base, "https"):
 		httpsserver.Run(args)
 	default:
-		fmt.Fprintln(os.Stderr, "usage: mx-core https|version [flags]  (MX-HTTPS)")
+		fmt.Fprintln(os.Stderr, "usage: mx-core https|decoy|version [flags]")
 		os.Exit(2)
 	}
 }
