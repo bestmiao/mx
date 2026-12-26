@@ -148,8 +148,8 @@ url_encode() {
 mx_link() { echo "https://$(url_encode "$1"):$(url_encode "$2")@$3:$4#$5"; }
 
 # 呈现节点信息+链接（安装/查看/编辑共用；从 env 文件读）
-# 节点信息绿色显示（仅终端；非终端不带颜色码。链接本身保持纯文本，
-# 只有标签绿色，复制链接不污染）
+# 节点信息绿色显示（仅终端；非终端不带颜色码。节点链接整行绿色，
+# 颜色码在链接前后，终端复制时不带颜色码）
 GREEN=""; RESET=""
 if [ -t 1 ]; then GREEN=$(printf '\033[32m'); RESET=$(printf '\033[0m'); fi
 print_node() { # 前缀
@@ -162,7 +162,7 @@ print_node() { # 前缀
   echo "${GREEN}${pre}账号：$(env_get NODE_USER)${RESET}"
   echo "${GREEN}${pre}密码：$(env_get NODE_PASS)${RESET}"
   echo "${GREEN}${pre}名称：$nm${RESET}"
-  echo "${GREEN}${pre}节点链接：${RESET}$(mx_link "$(env_get NODE_USER)" "$(env_get NODE_PASS)" "$d" "$pt" "$nm")"
+  echo "${GREEN}${pre}节点链接：$(mx_link "$(env_get NODE_USER)" "$(env_get NODE_PASS)" "$d" "$pt" "$nm")${RESET}"
 }
 
 
