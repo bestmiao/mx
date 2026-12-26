@@ -34,6 +34,8 @@
 #   不申请证书、不安装/启动 mx-decoy。
 # 重装沿用旧 uuid/密钥/short id，节点链接不失效；新装独立
 # 生成凭据，不与其他节点共用。
+# 1G 硬盘：只下载预编译二进制，绝不在机上编译；临时文件
+# 用完即删，更新前检查可用空间，日志只记错误并限速。
 set -euo pipefail
 
 DECOY_BIN=${MX_DECOY_BIN:-/usr/local/bin/mx-decoy}
@@ -64,7 +66,6 @@ OPENRC_DIR=${MX_OPENRC_DIR:-${PX_OPENRC_DIR:-/etc/init.d}}
 LE_DIR=${MX_LE_DIR:-${PX_LE_DIR:-/etc/letsencrypt}}
 RUN_DIR=${MX_RUN_DIR:-/run}
 LOG_DIR=${MX_LOG_DIR:-/var/log}
-REPO_TARBALL=${MX_REPO_TARBALL:-${PX_REPO_TARBALL:-https://codeload.github.com/bestmiao/mx/tar.gz/refs/heads/main}}
 BIN_BASE_URL=${MX_BIN_BASE_URL:-https://github.com/bestmiao/mx/releases/latest/download}
 PREPARED=0
 TMP=""
@@ -272,6 +273,12 @@ command_background=true
 pidfile="/run/$svc.pid"
 output_log="/var/log/$svc.log"
 error_log="/var/log/$svc.log"
+start_pre() {
+  # 日志超过 1MiB 就截断，避免小硬盘被日志吃满
+  if [ -f "/var/log/$svc.log" ] && [ "$(wc -c < "/var/log/$svc.log" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+    : > "/var/log/$svc.log" 2>/dev/null || true
+  fi
+}
 set -a
 . "$envf"
 set +a
@@ -293,6 +300,8 @@ ExecStart=$bin $args
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=1048576
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=100
 
 [Install]
 WantedBy=multi-user.target
@@ -359,7 +368,7 @@ certbot_issue() {
   shift
   certbot certonly --cert-name "$domain" --standalone -d "$domain" \
     --non-interactive --agree-tos --key-type rsa --rsa-key-size 2048 \
-    --preferred-chain "ISRG Root X1" "$@" --keep-until-expiring >/dev/null 2>&1
+    --preferred-chain "ISRG Root X1" "$@" --keep-until-expiring --max-log-backups 0 >/dev/null 2>&1
 }
 
 # 申请证书：certbot standalone 自己占 80。域名 [邮箱]
@@ -748,10 +757,42 @@ choose_target_domain() {
   done
 }
 
-# ---- 依赖与源码编译 ----
-install_deps() { # [domain|nodomain]：无域名不装 certbot
-  local mode=${1:-domain} pkgs="curl ca-certificates openssl"
-  [ "$mode" = domain ] && pkgs="$pkgs certbot"
+# ---- 依赖与预编译二进制（1G 硬盘：不在机上编译）----
+cleanup_package_cache() {
+  rm -rf /var/cache/apk/* /var/cache/apt/archives/*.deb \
+    /var/lib/apt/lists/* 2>/dev/null || true
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get clean >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
+# 可用空间（MB）：路径所在文件系统，取不到输出空
+free_mb() {
+  df -Pk "${1:-/}" 2>/dev/null | awk 'NR == 2 { print int($4 / 1024) }'
+}
+
+# 下载/更新前空间检查：sing-box 本体约 70-80MB，更新时
+# 新旧两份短暂共存；空间不够先清包缓存，再不够就停，
+# 不装半成品、不动已装节点。
+require_free_mb() { # 需要 MB 说明
+  local need=$1 avail
+  cleanup_package_cache
+  avail=$(free_mb /)
+  if [ -n "$avail" ] && [ "$avail" -lt "$need" ]; then
+    die "磁盘空间不足：可用 ${avail}MB，$2至少需要 ${need}MB（1G 硬盘请先清理日志/缓存后重跑，已装节点不受影响）"
+  fi
+}
+
+install_deps() { # [domain|nodomain]：只装缺的；无域名不装 certbot
+  local mode=${1:-domain} pkgs=""
+  command -v curl >/dev/null 2>&1 || pkgs="$pkgs curl"
+  command -v openssl >/dev/null 2>&1 || pkgs="$pkgs openssl"
+  [ -f /etc/ssl/certs/ca-certificates.crt ] || pkgs="$pkgs ca-certificates"
+  if [ "$mode" = domain ]; then
+    command -v certbot >/dev/null 2>&1 || pkgs="$pkgs certbot"
+  fi
+  [ -n "$pkgs" ] || return 0
   detect_os
   if [ "$PKG" = apk ]; then
     # shellcheck disable=SC2086
@@ -762,76 +803,39 @@ install_deps() { # [domain|nodomain]：无域名不装 certbot
     { apt-get update -qq && apt-get install -y -qq $pkgs >/dev/null; } \
       || die "依赖安装失败（apt-get）"
   fi
-  # 小硬盘省空间：apt 索引和包缓存装完就清（apk 本就 --no-cache）
-  if [ "$PKG" = apt ]; then
-    apt-get clean >/dev/null 2>&1 || true
-    rm -rf /var/lib/apt/lists/* 2>/dev/null || true
+  cleanup_package_cache
+}
+
+# 临时目录优先放 tmpfs（/dev/shm 够 48MB 时），下载包不占
+# 硬盘；不够才落磁盘，用完立刻删。
+make_tmp() {
+  local shm_avail
+  if [ -d /dev/shm ] && [ -w /dev/shm ]; then
+    shm_avail=$(free_mb /dev/shm)
+    if [ -n "$shm_avail" ] && [ "$shm_avail" -ge 48 ]; then
+      TMP=$(mktemp -d /dev/shm/mx-reality.XXXXXX 2>/dev/null) && return 0
+    fi
   fi
+  TMP=$(mktemp -d)
+}
+cleanup_tmp() {
+  [ -n "${TMP:-}" ] && rm -rf "$TMP"
+  TMP=""
+  PREPARED=0
+  trap - EXIT 2>/dev/null || true
 }
 
-# 拉仓库源码到 $TMP/repo（MX_SRC_DIR 指定本地仓库根目录时直接用，调试/离线用；旧 PX_SRC_DIR 兜底）
-fetch_src() {
-  if [ -n "${MX_SRC_DIR:-${PX_SRC_DIR:-}}" ]; then
-    SRC_ROOT=${MX_SRC_DIR:-$PX_SRC_DIR}
-    [ -d "$SRC_ROOT" ] || die "MX_SRC_DIR 不存在：$SRC_ROOT"
-    return 0
-  fi
-  curl -fsSL "$REPO_TARBALL" -o "$TMP/mx.tar.gz" || die "源码拉取失败，检查网络"
-  tar -xzf "$TMP/mx.tar.gz" -C "$TMP" || die "源码解压失败"
-  SRC_ROOT=$TMP/mx-main
-  [ -d "$SRC_ROOT" ] || die "源码不完整（没有 mx-main 目录）"
-}
-
-# 可用空间（MB）：路径所在文件系统，取不到输出空
-free_mb() {
-  df -Pk "${1:-/}" 2>/dev/null | awk 'NR == 2 { print int($4 / 1024) }'
-}
-
-# 清 Go 缓存：默认位置的旧缓存（以前版本编译留下的，1G 硬盘的大头，
-# 模块+构建缓存能占 300MB+）和本次临时缓存都删，删了能重新下，不影响已装服务
-clean_go_cache() {
-  local d
-  if command -v go >/dev/null 2>&1; then
-    for d in "$(go env GOCACHE 2>/dev/null)" "$(go env GOMODCACHE 2>/dev/null)"; do
-      case "$d" in
-        ""|"/"|"$HOME") ;;
-        *) rm -rf "$d" 2>/dev/null || true ;;
-      esac
-    done
-  fi
-  [ -n "${TMP:-}" ] && rm -rf "$TMP/gocache" "$TMP/gomodcache" "$TMP/gopath" "$TMP/gotmp" "$TMP/mod" "$TMP/build" 2>/dev/null
-  [ -n "${BUILD_TMP:-}" ] && rm -rf "$BUILD_TMP" 2>/dev/null
-  # 包管理器缓存也是可恢复项，小盘编译前一并清
-  rm -rf /var/cache/apk/* /var/cache/apt/archives/*.deb 2>/dev/null || true
-  return 0
-}
-
-# 回退源码编译时才装 Go（正常下载二进制不装，省 200MB+ 和编译内存）
-install_go() {
-  command -v go >/dev/null 2>&1 && return 0
-  detect_os
-  if [ "$PKG" = apk ]; then
-    apk add --no-cache go >/dev/null || die "Go 安装失败（apk）"
-  else
-    { apt-get update -qq && apt-get install -y -qq golang-go >/dev/null; } \
-      || die "Go 安装失败（apt-get）"
-    apt-get clean >/dev/null 2>&1 || true
-    rm -rf /var/lib/apt/lists/* 2>/dev/null || true
-  fi
-  command -v go >/dev/null || die "Go 安装失败"
-}
-
-# 下载预编译伪装站并校验 sha256：标签 目标二进制；成功返回 0，失败返回 1
-# （调用方回退源码编译）。校验文件 sha256sums.txt 只下一次。
+# 下载预编译伪装站并校验 sha256，直接下到目标同目录临时
+# 文件，校验后原子改名；峰值只有新旧两份小二进制。
 download_decoy() {
-  local label=$1 bin=$2 arch name want got
+  local label=$1 bin=$2 arch name want got tmpbin
   case "$(uname -m)" in
     x86_64|amd64) arch=amd64 ;;
     aarch64|arm64) arch=arm64 ;;
     *) return 1 ;;
   esac
   name=mx-decoy-linux-$arch
-  [ -n "$TMP" ] || TMP=$(mktemp -d)
+  [ -n "$TMP" ] || make_tmp
   if [ ! -f "$TMP/sha256sums.txt" ]; then
     curl -fsSL --connect-timeout 15 --retry 3 --retry-delay 2 --max-time 60 \
       "$BIN_BASE_URL/sha256sums.txt" \
@@ -839,93 +843,42 @@ download_decoy() {
   fi
   want=$(awk -v n="$name" '$2 == n { print $1 }' "$TMP/sha256sums.txt" | head -1)
   [ -n "$want" ] || return 1
-  curl -fsSL --connect-timeout 15 --retry 3 --retry-delay 2 --max-time 300 \
-    "$BIN_BASE_URL/$name" -o "$TMP/$name" 2>/dev/null || return 1
-  if command -v sha256sum >/dev/null 2>&1; then
-    got=$(sha256sum "$TMP/$name" | awk '{ print $1 }')
-  else
-    got=$(openssl dgst -sha256 "$TMP/$name" | awk '{ print $NF }')
-  fi
-  [ "$got" = "$want" ] || return 1
   mkdir -p "$(dirname "$bin")"
-  install -m 755 "$TMP/$name" "$bin" || return 1
-  rm -f "$TMP/$name"
+  tmpbin="$bin.tmp.$$"
+  rm -f "$tmpbin"
+  curl -fsSL --connect-timeout 15 --retry 3 --retry-delay 2 --max-time 300 \
+    "$BIN_BASE_URL/$name" -o "$tmpbin" 2>/dev/null || { rm -f "$tmpbin"; return 1; }
+  if command -v sha256sum >/dev/null 2>&1; then
+    got=$(sha256sum "$tmpbin" | awk '{ print $1 }')
+  else
+    got=$(openssl dgst -sha256 "$tmpbin" | awk '{ print $NF }')
+  fi
+  if [ "$got" != "$want" ]; then rm -f "$tmpbin"; return 1; fi
+  chmod 755 "$tmpbin" || { rm -f "$tmpbin"; return 1; }
+  mv "$tmpbin" "$bin" || { rm -f "$tmpbin"; return 1; }
+  rm -f "$TMP/sha256sums.txt"
   return 0
 }
 
-# 编译伪装站并安装到目标路径：标签 源码子目录 包路径 目标二进制
-# （decoy/ 小服务源码）
-# 小硬盘（1G）编译防爆：Go 工具链本身占 200MB+，可用 268MB 时缓存
-# 全落磁盘必爆、全放 tmpfs 又挤爆小内存机的内存盘（实测峰值 241MB）。
-# 拆开放：构建缓存/临时/产物放 tmpfs（实测约 111MB），模块缓存留磁盘
-# （实测峰值约 130MB，268MB 可用装得下）；tmpfs 不可用才全回退磁盘。
-# 编译前清旧缓存、编译完立刻清本次缓存，峰值只占一份缓存，不累积；
-# 空间不够先停并报数，不装半成品。
-build_decoy() { # 标签 源码子目录 包路径 目标二进制
-  local label=$1 dir pkg bin out avail shm_avail need
-  pkg=$3
-  bin=$4
-  # 优先下载预编译二进制（校验 sha256），失败回退源码编译
-  if download_decoy "$label" "$bin"; then
-    return 0
-  fi
-  echo "预编译二进制下载失败，回退源码编译 $label 伪装站" >&2
-  install_go
-  [ -n "${SRC_ROOT:-}" ] && [ -d "$SRC_ROOT" ] || fetch_src
-  dir=$SRC_ROOT/$2
-  if [ ! -d "$dir" ]; then
-    die "仓库里没有 $label 源码：缺 $2/ 目录（应放在 bestmiao/mx 仓库根目录下），先把源码推到仓库再装"
-  fi
-  clean_go_cache
-  # 选编译目录：/dev/shm 是 tmpfs 且可用 >=130MB 就用内存盘放构建缓存
-  BUILD_TMP=""
-  if [ -d /dev/shm ] && [ -w /dev/shm ]; then
-    shm_avail=$(free_mb /dev/shm)
-    if [ -n "$shm_avail" ] && [ "$shm_avail" -ge 130 ]; then
-      BUILD_TMP=$(mktemp -d /dev/shm/mx-build.XXXXXX 2>/dev/null) || BUILD_TMP=""
-    fi
-  fi
-  if [ -n "$BUILD_TMP" ]; then
-    need=160  # 磁盘只放模块缓存（约130MB）+二进制，268MB 可用装得下
-  else
-    BUILD_TMP=$TMP/build
-    mkdir -p "$BUILD_TMP"
-    need=250  # 全回退磁盘编译：构建+模块缓存峰值约 241MB
-  fi
-  avail=$(free_mb /)
-  if [ -n "$avail" ] && [ "$avail" -lt "$need" ]; then
-    clean_go_cache
-    die "磁盘空间不足：可用 ${avail}MB，至少需要 ${need}MB，请清理磁盘后重跑（已装节点不受影响、凭据不变）"
-  fi
-  out=$BUILD_TMP/$(basename "$bin")
-  mkdir -p "$BUILD_TMP/gocache" "$BUILD_TMP/gotmp" "$TMP/mod/gomodcache" "$TMP/mod/gopath"
-  # GOMEMLIMIT/GOGC 限内存：小内存机编译不 OOM、不把 tmpfs 缓存挤爆
-  if ! (cd "$dir" && CGO_ENABLED=0 GOMAXPROCS=1 GOTOOLCHAIN=auto \
-      GOMEMLIMIT=256MiB GOGC=50 GOFLAGS=-p=1 \
-      GOCACHE="$BUILD_TMP/gocache" GOMODCACHE="$TMP/mod/gomodcache" \
-      GOPATH="$TMP/mod/gopath" GOTMPDIR="$BUILD_TMP/gotmp" \
-      go build -trimpath -buildvcs=false -ldflags "-s -w" -o "$out" "$pkg"); then
-    clean_go_cache
-    die "编译失败（磁盘可用 $(free_mb /)MB，清理磁盘后重跑，已装节点凭据不变）"
-  fi
-  mkdir -p "$(dirname "$bin")"
-  if ! install -m 755 "$out" "$bin"; then
-    clean_go_cache
-    die "写入 $label 二进制失败（可用空间 $(free_mb /)MB，多为磁盘空间不足，清理后重跑，已装节点凭据不变）"
-  fi
-  clean_go_cache
-  BUILD_TMP=""
+# 只用预编译 mx-decoy；下载失败就停，绝不在机上编译
+# （Go 工具链+缓存会吃掉几百 MB，1G 硬盘扛不住）。
+ensure_decoy() {
+  require_free_mb 96 "安装伪装站"
+  download_decoy MX-REALITY "$DECOY_BIN" \
+    || die "mx-decoy 预编译二进制下载或校验失败，检查网络后重跑（不在机上编译，已装节点不受影响）"
 }
 
-# 安装前准备：依赖只装一次，编译完清缓存，小盘峰值只占一份。
+# 安装前准备：依赖只装缺的，临时目录用完即删。
 prepare_install() { # [domain|nodomain]
   [ "$PREPARED" = 1 ] && return 0
   install_deps "${1:-domain}"
-  mkdir -p "$CFG_DIR" "$ACME_WEBROOT/.well-known/acme-challenge"
+  mkdir -p "$CFG_DIR"
+  if [ "${1:-domain}" = domain ]; then
+    mkdir -p "$ACME_WEBROOT/.well-known/acme-challenge"
+  fi
   chmod 700 "$CFG_DIR"
-  TMP=$(mktemp -d)
-  trap 'rm -rf "$TMP"' EXIT
-  SRC_ROOT=""
+  make_tmp
+  trap 'cleanup_tmp' EXIT
   PREPARED=1
 }
 
@@ -946,17 +899,15 @@ finish_install() {
   enable_bbr || echo "警告：BBR/缓冲调优未完全成功，节点不受影响，可稍后选菜单 6 重试。"
   remove_old_core
   install_shortcut
-  [ -n "$TMP" ] && rm -rf "$TMP"
-  trap - EXIT
-  PREPARED=0
-  TMP=""
+  cleanup_package_cache
+  cleanup_tmp
 }
 
 # ---- MX-REALITY（sing-box 内核）----
 # 下载官方 sing-box 固定版并校验 sha256，只装本体二进制。
 # 已装同版本直接跳过（更新时版本变了才重下）。
 download_singbox() {
-  local arch want got name
+  local arch want got name tmpbin
   if [ -x "$SB_BIN" ] && "$SB_BIN" version 2>/dev/null | head -1 | grep -q "sing-box version $SB_VERSION"; then
     return 0
   fi
@@ -965,28 +916,44 @@ download_singbox() {
     aarch64|arm64) arch=arm64; want=$SB_SHA256_ARM64 ;;
     *) die "sing-box 不支持这个架构：$(uname -m)" ;;
   esac
+  # 更新峰值：旧本体 + 新本体 + 下载包（包优先放 tmpfs）
+  if [ -x "$SB_BIN" ]; then
+    require_free_mb 192 "更新 sing-box"
+  else
+    require_free_mb 128 "安装 sing-box"
+  fi
   name=sing-box-$SB_VERSION-linux-$arch
-  [ -n "$TMP" ] || TMP=$(mktemp -d)
+  [ -n "$TMP" ] || make_tmp
   echo "下载 sing-box 内核 v$SB_VERSION（$arch）…"
   if [ -n "${MX_SB_TARBALL:-}" ]; then
     cp "$MX_SB_TARBALL" "$TMP/$name.tar.gz" || die "sing-box 本地包读取失败"
   else
     curl -fsSL --connect-timeout 15 --retry 3 --retry-delay 2 --max-time 600 \
       "$SB_BASE_URL/v$SB_VERSION/$name.tar.gz" -o "$TMP/$name.tar.gz" \
-      || die "sing-box 下载失败，检查网络后重跑（已装节点不受影响）"
+      || { rm -f "$TMP/$name.tar.gz"; die "sing-box 下载失败，检查网络后重跑（已装节点不受影响）"; }
   fi
   if command -v sha256sum >/dev/null 2>&1; then
     got=$(sha256sum "$TMP/$name.tar.gz" | awk '{ print $1 }')
   else
     got=$(openssl dgst -sha256 "$TMP/$name.tar.gz" | awk '{ print $NF }')
   fi
-  [ "$got" = "$want" ] || die "sing-box 校验失败（sha256 不对），已拒绝安装"
-  rm -rf "$TMP/sb-extract"; mkdir -p "$TMP/sb-extract"
-  tar -xzf "$TMP/$name.tar.gz" -C "$TMP/sb-extract" || die "sing-box 解压失败"
-  [ -f "$TMP/sb-extract/$name/sing-box" ] || die "sing-box 包里没有本体二进制"
+  if [ "$got" != "$want" ]; then
+    rm -f "$TMP/$name.tar.gz"
+    die "sing-box 校验失败（sha256 不对），已拒绝安装"
+  fi
   mkdir -p "$(dirname "$SB_BIN")"
-  install -m 755 "$TMP/sb-extract/$name/sing-box" "$SB_BIN" || die "写入 sing-box 失败（磁盘空间不足？）"
-  rm -rf "$TMP/sb-extract" "$TMP/$name.tar.gz"
+  tmpbin="$SB_BIN.tmp.$$"
+  rm -f "$tmpbin"
+  # 只解压本体一个文件到目标同目录，解完立刻删下载包，
+  # 再原子改名替换；不整包解压、不多留一份拷贝。
+  if ! tar -xzf "$TMP/$name.tar.gz" -O "$name/sing-box" > "$tmpbin"; then
+    rm -f "$tmpbin" "$TMP/$name.tar.gz"
+    die "sing-box 解压失败"
+  fi
+  rm -f "$TMP/$name.tar.gz"
+  [ -s "$tmpbin" ] || { rm -f "$tmpbin"; die "sing-box 包里没有本体二进制"; }
+  chmod 755 "$tmpbin" || { rm -f "$tmpbin"; die "写入 sing-box 失败（磁盘空间不足？）"; }
+  mv "$tmpbin" "$SB_BIN" || { rm -f "$tmpbin"; die "写入 sing-box 失败（磁盘空间不足？）"; }
 }
 
 # reality.env：值已校验（域名/地址/uuid/密钥/sid 均无空格与
@@ -1035,7 +1002,7 @@ write_reality_config() {
   mkdir -p "$CFG_DIR"
   cat > "$SB_CFG" <<EOF
 {
-  "log": { "level": "warn" },
+  "log": { "level": "error" },
   "inbounds": [
     {
       "type": "vless",
@@ -1222,7 +1189,7 @@ install_reality_node() {
   else
     echo "证书验证走 HTTP-01，需要 80 端口公网可达（安全组/防火墙放行 80 和 $PORT 的 TCP）。"
     progress 35 "下载伪装站"
-    build_decoy MX-REALITY decoy . "$DECOY_BIN"
+    ensure_decoy
   fi
   progress 55 "下载 sing-box 内核"
   download_singbox
@@ -1320,7 +1287,7 @@ edit_reality_node() {
   if [ "$MODE" = nodomain ]; then
     choose_target_domain "${REGION:-}" "${TARGET:-}"
   else
-    build_decoy MX-REALITY decoy . "$DECOY_BIN"
+    ensure_decoy
   fi
   download_singbox
   ensure_credentials
@@ -1466,15 +1433,14 @@ update_all() {
   fi
   mode=$(reality_mode)
   command -v curl >/dev/null 2>&1 || install_deps "$mode"
-  if [ -n "$TMP" ]; then
-    rm -f "$TMP/sha256sums.txt" "$TMP"/mx-decoy-linux-amd64 "$TMP"/mx-decoy-linux-arm64 2>/dev/null || true
-  else
-    TMP=$(mktemp -d)
-  fi
+  cleanup_tmp
+  make_tmp
+  trap 'cleanup_tmp' EXIT
   if [ "$mode" = domain ]; then
     echo "正在下载最新 mx-decoy（伪装站）…"
     if ! download_decoy "MX-REALITY" "$DECOY_BIN"; then
       echo "更新失败：最新 mx-decoy 下载或校验失败，已装节点不受影响，凭据不变。"
+      cleanup_tmp
       return 1
     fi
   else
@@ -1514,6 +1480,8 @@ update_all() {
   else
     echo "更新已执行，但有警告，看上面提示；凭据/端口/连接地址/SNI/链接不变。"
   fi
+  cleanup_package_cache
+  cleanup_tmp
   return "$rc"
 }
 
