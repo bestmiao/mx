@@ -16,8 +16,8 @@
 #   安装默认开启 BBR+fq 并持久化，不用手动选菜单（菜单 6 可重开）
 #   主菜单：1 安装MX-REALITY / 2 查看节点 / 3 编辑节点 /
 #         4 卸载节点（只删节点，保留 sb 命令）/
-#         5 卸载脚本/全部卸载（只删 MX-REALITY 与 sb 命令，
-#           MX-HTTPS 不受影响，确认回车=是）/
+#         5 卸载脚本/全部卸载（连 sb 命令一起删，
+#           确认回车=是）/
 #         6 开启BBR / 7 更新（脚本+sing-box+mx-core 一起更新）/
 #         8 退出脚本
 #   bash install-reality.sh [--proto reality] [--domain 域名]
@@ -1104,7 +1104,7 @@ menu() {
     echo "2. 查看节点"
     echo "3. 编辑节点"
     echo "4. 卸载节点（保留 sb 命令）"
-    echo "5. 卸载脚本/全部卸载（连 sb 命令一起删，MX-HTTPS 不受影响）"
+    echo "5. 卸载脚本/全部卸载（连 sb 命令一起删）"
     echo "6. 开启BBR"
     echo "7. 更新（内核+脚本）"
     echo "8. 退出脚本"

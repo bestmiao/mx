@@ -11,8 +11,8 @@
 #   安装默认开启 BBR+fq 并持久化，不用手动选菜单（菜单 6 可重开）
 #   主菜单：1 安装MX-HTTPS / 2 查看节点 / 3 编辑节点 /
 #         4 卸载节点（只删节点，保留 mx 命令）/
-#         5 卸载脚本/全部卸载（只删 MX-HTTPS 与 mx/px/mxpx 命令，
-#           REALITY 不受影响，确认回车=是）/
+#         5 卸载脚本/全部卸载（连 mx/px/mxpx 命令一起删，
+#           确认回车=是）/
 #         6 开启BBR / 7 更新（脚本+mx-core 一起更新，停删旧 mx-ss）/
 #         8 退出脚本
 #   bash install-mx.sh [--proto mx] [--domain 域名] [--port 端口]
@@ -1173,7 +1173,7 @@ menu() {
     echo "2. 查看节点"
     echo "3. 编辑节点"
     echo "4. 卸载节点（保留 mx 命令）"
-    echo "5. 卸载脚本/全部卸载（连 mx 命令一起删，REALITY 不受影响）"
+    echo "5. 卸载脚本/全部卸载（连 mx 命令一起删）"
     echo "6. 开启BBR"
     echo "7. 更新（内核+脚本）"
     echo "8. 退出脚本"
