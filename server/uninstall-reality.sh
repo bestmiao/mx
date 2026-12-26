@@ -17,6 +17,7 @@ set -u
 DECOY_BIN=${MX_DECOY_BIN:-/usr/local/bin/mx-decoy}
 OLD_BIN=${MX_OLD_BIN:-/usr/local/bin/mx-core}
 SB_BIN=${MX_SB_BIN:-/usr/local/bin/sing-box}
+XRAY_BIN=${MX_XRAY_BIN:-/usr/local/bin/xray}
 CFG_DIR=${MX_CFG_DIR:-${PX_CFG_DIR:-/usr/local/etc/px-node}}
 ACME_WEBROOT=${MX_ACME_WEBROOT:-${PX_ACME_WEBROOT:-/var/www/acme}}
 SHORTCUT=${MX_REALITY_SHORTCUT:-/usr/local/bin/sb}
@@ -81,7 +82,7 @@ done
 command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload >/dev/null 2>&1 || true
 
 # 二进制、配置、命令（含清理旧 mx-core 文件）
-rm -f "$SB_BIN" "$DECOY_BIN" "$SHORTCUT"
+rm -f "$SB_BIN" "$XRAY_BIN" "$DECOY_BIN" "$SHORTCUT" /usr/bin/sb
 if [ -n "${OLD_BIN:-}" ] && [ "$OLD_BIN" != "$DECOY_BIN" ]; then
   rm -f "$OLD_BIN"
 fi
