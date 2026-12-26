@@ -25,8 +25,9 @@
 #   bash install-reality.sh uninstall [reality]
 #       （reality=卸载节点，保留 mx 命令；不带参数=全部
 #       卸载，连 mx 命令一起删）
-# 默认端口 8443（可手填，如填 443），TCP 双栈监听，
-#   纯 IPv6 可用。装时避开 80 与伪装站本机端口 8444。
+# 新装默认端口 443（可手填其他端口），TCP 双栈监听，
+#   纯 IPv6 可用。已装节点重跑/更新保留原端口，不擅自改。
+#   装时避开 80 与伪装站本机端口 8444。
 # 内核：官方 Release 固定版本下载并校验 sha256，只装
 # sing-box 本体一个二进制。Alpine(musl) 用 sing-box 的 -musl 包，
 # 不能用 glibc 包（会报 required file not found）。
@@ -55,7 +56,7 @@ XRAY_BIN=${MX_XRAY_BIN:-/usr/local/bin/xray}
 REALITY_SVC=mx-reality
 DECOY_SVC=mx-decoy
 DECOY_PORT=${MX_DECOY_PORT:-8444}
-REALITY_DEFAULT_PORT=8443
+REALITY_DEFAULT_PORT=443
 CFG_DIR=${MX_CFG_DIR:-${PX_CFG_DIR:-/usr/local/etc/px-node}}
 REALITY_ENV=$CFG_DIR/reality.env
 SB_CFG=$CFG_DIR/reality.json
@@ -129,8 +130,12 @@ old_transport_marked() {
 }
 cleanup_old_xray() { rm -f "$XRAY_BIN"; }
 migrate_reality_env() {
+  local pt
   [ -f "$REALITY_ENV" ] || return 0
   sed -i '/^REALITY_TRANSPORT=/d;/^REALITY_PATH=/d' "$REALITY_ENV"
+  # 旧 env 缺端口时从现有 sing-box 配置补回，更新不改原端口
+  pt=$(reality_existing_port)
+  if [ -n "$pt" ]; then env_set "$REALITY_ENV" REALITY_PORT "$pt"; fi
   chmod 600 "$REALITY_ENV"
 }
 reality_endpoint() {
@@ -144,6 +149,22 @@ reality_sni() {
   sni=$(env_get_from "$REALITY_ENV" REALITY_SNI)
   [ -n "$sni" ] || sni=$(env_get_from "$REALITY_ENV" REALITY_DOMAIN)
   echo "$sni"
+}
+# 已装节点原端口：优先 reality.env，旧 env 缺失时读现有配置。
+# 没有已装端口输出空；新装才用默认 443。
+reality_existing_port() {
+  local pt
+  pt=$(env_get_from "$REALITY_ENV" REALITY_PORT)
+  if valid_port "$pt"; then echo "$pt"; return 0; fi
+  if [ -f "$SB_CFG" ]; then
+    pt=$(sed -n 's/.*"listen_port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$SB_CFG" | head -1)
+    if valid_port "$pt"; then echo "$pt"; return 0; fi
+  fi
+}
+reality_port() {
+  local pt
+  pt=$(reality_existing_port)
+  echo "${pt:-$REALITY_DEFAULT_PORT}"
 }
 mode_label() {
   if [ "$1" = nodomain ]; then echo "无域名"; else echo "有域名"; fi
@@ -174,7 +195,7 @@ print_reality_node() { # 前缀
   mode=$(reality_mode)
   endpoint=$(reality_endpoint)
   sni=$(reality_sni)
-  pt=$(env_get_from "$REALITY_ENV" REALITY_PORT); pt=${pt:-$REALITY_DEFAULT_PORT}
+  pt=$(reality_port)
   nm=$(env_get_from "$REALITY_ENV" REALITY_NAME); nm=${nm:-${endpoint%%.*}}
   region=$(env_get_from "$REALITY_ENV" REALITY_REGION)
   target=$(env_get_from "$REALITY_ENV" REALITY_TARGET)
@@ -1049,7 +1070,7 @@ write_reality_config() {
   local mode sni pt uuid priv sid dest dest_port
   mode=$(reality_mode)
   sni=$(reality_sni)
-  pt=$(env_get_from "$REALITY_ENV" REALITY_PORT); pt=${pt:-$REALITY_DEFAULT_PORT}
+  pt=$(reality_port)
   uuid=$(env_get_from "$REALITY_ENV" REALITY_UUID)
   priv=$(env_get_from "$REALITY_ENV" REALITY_PRIV)
   sid=$(env_get_from "$REALITY_ENV" REALITY_SID)
@@ -1225,7 +1246,7 @@ install_reality_node() {
   tune_socket_buffers
   local old_mode conflict detected_endpoint
   old_mode=$(reality_mode)
-  [ -n "${PORT:-}" ] || PORT=$(env_get_from "$REALITY_ENV" REALITY_PORT)
+  [ -n "${PORT:-}" ] || PORT=$(reality_existing_port)
   [ -n "${NAME:-}" ] || NAME=$(env_get_from "$REALITY_ENV" REALITY_NAME)
   choose_mode "$old_mode"
   if [ "$MODE" = domain ]; then
@@ -1252,7 +1273,11 @@ install_reality_node() {
     valid_endpoint "$ENDPOINT" || die "连接地址不对：$ENDPOINT"
     DOMAIN=$ENDPOINT
   fi
-  PORT=$(ask_keep "端口（可自定义，回车默认 ${PORT:-$REALITY_DEFAULT_PORT}）" "${PORT:-$REALITY_DEFAULT_PORT}")
+  if [ -n "${PORT:-}" ]; then
+    PORT=$(ask_keep "端口（可自定义，回车保留 $PORT）" "$PORT")
+  else
+    PORT=$(ask_keep "端口（可自定义，回车默认 $REALITY_DEFAULT_PORT）" "$REALITY_DEFAULT_PORT")
+  fi
   PORT=${PORT:-$REALITY_DEFAULT_PORT}
   if [ -z "${NAME:-}" ]; then
     if [ "$MODE" = nodomain ]; then
@@ -1328,7 +1353,7 @@ edit_reality_node() {
   detect_os
   ensure_shortcut
   old_mode=$(reality_mode)
-  pt=$(env_get_from "$REALITY_ENV" REALITY_PORT); pt=${pt:-$REALITY_DEFAULT_PORT}
+  pt=$(reality_port)
   nm=$(env_get_from "$REALITY_ENV" REALITY_NAME)
   echo "当前节点："
   print_reality_node "  "
@@ -1621,7 +1646,7 @@ usage() {
   echo "  bash install-reality.sh update   更新脚本 + sing-box + decoy 并重启服务（凭据不变）"
   echo "  bash install-reality.sh uninstall [reality]"
   echo "      reality=卸载节点（保留 mx 命令）；不带参数=全部卸载，连 mx 命令一起删"
-  echo "默认端口：MX-REALITY $REALITY_DEFAULT_PORT（TCP，双栈监听，可手填）"
+  echo "新装默认端口：MX-REALITY $REALITY_DEFAULT_PORT（TCP，双栈监听，可手填；已装节点保留原端口）"
 }
 
 ARG_COUNT=$#
