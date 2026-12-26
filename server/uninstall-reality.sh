@@ -50,8 +50,11 @@ if [ "${1:-}" != "-y" ] && [ "${1:-}" != "--yes" ] && [ "${MX_UNINSTALL_YES:-}" 
 fi
 
 REALITY_DOMAIN=""
+REALITY_MODE=""
 if [ -f "$CFG_DIR/reality.env" ]; then
-  REALITY_DOMAIN=$(sed -n 's/^REALITY_DOMAIN=//p' "$CFG_DIR/reality.env" | head -1 | tr -d '"'\'" \r")
+  REALITY_MODE=$(sed -n 's/^REALITY_MODE=//p' "$CFG_DIR/reality.env" | head -1 | tr -d '"'\'" \r")
+  REALITY_DOMAIN=$(sed -n 's/^REALITY_ENDPOINT=//p' "$CFG_DIR/reality.env" | head -1 | tr -d '"'\'" \r")
+  [ -n "$REALITY_DOMAIN" ] || REALITY_DOMAIN=$(sed -n 's/^REALITY_DOMAIN=//p' "$CFG_DIR/reality.env" | head -1 | tr -d '"'\'" \r")
 fi
 
 # 停删服务（systemd 与 OpenRC 都试，失败不中断）
@@ -89,8 +92,8 @@ if [ -n "${SHORTCUT_OLD:-}" ] && [ "$SHORTCUT_OLD" != "$SHORTCUT" ] \
 fi
 rm -rf "$CFG_DIR"
 
-# 证书：删节点域名那张（certbot 优先，没有时手动删该域名目录）
-if [ -n "$REALITY_DOMAIN" ]; then
+# 证书：有域名方式才删节点域名那张（无域名不申请证书）
+if [ "$REALITY_MODE" != "nodomain" ] && [ -n "$REALITY_DOMAIN" ]; then
   case "$REALITY_DOMAIN" in ''|*/*|*..*) ;;
     *)
       if command -v certbot >/dev/null 2>&1; then
