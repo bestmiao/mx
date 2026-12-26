@@ -1,34 +1,32 @@
 #!/bin/bash
-# MX 一键安装：两个协议并列——MX-HTTPS（自研 Go 核心，链接
-# https://）与 MX-REALITY（sing-box 内核跑标准 VLESS+REALITY
-# +Vision，链接 vless://，第三方客户端 Xray/sing-box 能连，
-# MX 客户端不支持它）。REALITY 伪装站用自己的 Home Media
-# Center（mx-core decoy 只监听本机 127.0.0.1:8444 作 dest，
-# 自己域名证书、不跳转直接 200、TLS1.3+X25519+H2、SNI 与
-# 域名必须匹配，不借别人的站）。
+# MX 一键安装：只装 MX-HTTPS（自研 Go 核心，链接 https://）。
+# MX-REALITY 是单独脚本 server/install-reality.sh（装后命令
+# reality），本脚本不装/不查看/不编辑/不卸载 REALITY，更新与
+# 全部卸载都不碰已装的 REALITY 服务/配置（共用配置目录
+# /usr/local/etc/px-node，只动自己的 node.env）。
 # SS 已移除：不再安装/查看/编辑，旧 mx-ss 服务在安装、更新、
 # 卸载时自动停删清理（见 cleanup_legacy_*）。
 # 用法：
 #   无参数运行进编号菜单；安装后输入 mx 进菜单（旧命令 px/mxpx 也可）
-#   主菜单：1 安装MX-HTTPS / 2 安装MX-REALITY / 3 全部安装 /
-#         4 查看节点 / 5 编辑节点 / 6 卸载节点（只删节点，保留 mx 命令）/
-#         7 更新（脚本+核心+sing-box 一起更新，停删旧 mx-ss）/
-#         8 退出脚本 / 9 开启BBR /
-#         10 卸载脚本/全部卸载（节点+配置+证书+mx/px/mxpx 命令全删，确认回车=是）
-#   bash install-mx.sh --proto mx|reality|all [--domain 域名] [--port 端口]
+#   安装默认开启 BBR+fq 并持久化，不用手动选菜单（菜单 6 可重开）
+#   主菜单：1 安装MX-HTTPS / 2 查看节点 / 3 编辑节点 /
+#         4 卸载节点（只删节点，保留 mx 命令）/
+#         5 卸载脚本/全部卸载（只删 MX-HTTPS 与 mx/px/mxpx 命令，
+#           REALITY 不受影响，确认回车=是）/
+#         6 开启BBR / 7 更新（脚本+mx-core 一起更新，停删旧 mx-ss）/
+#         8 退出脚本
+#   bash install-mx.sh [--proto mx] [--domain 域名] [--port 端口]
 #       [--user 账号] [--pass 密码] [--email 邮箱] [--name 节点名]
-#       （不带 --proto 默认 mx=MX-HTTPS，旧 --proto px/mxpx/https 同 mx；
-#       reality=MX-REALITY，all=两个都装；--proto ss/vless 已移除报错）
-#   bash install-mx.sh update     更新脚本+核心+sing-box（同菜单 7）
-#   bash install-mx.sh uninstall [mx|reality|ss|vless]
-#       （mx=卸载 MX-HTTPS 节点，reality=卸载 MX-REALITY 节点，
-#       都保留 mx 命令；ss/vless=只清理对应旧版服务残留；
-#       不带参数=全部卸载，连 mx 命令一起删）
-# 默认端口：MX-HTTPS 443（TCP + UDP 真 HTTP/3，混淆 QUIC 跳跃
-#   UDP 30000-30099），MX-REALITY 8443（单独装可手填 443，
-#   全部安装 HTTPS 443 + REALITY 8443），双栈监听，纯 IPv6 可用。
-# sing-box：官方 Release 固定版本下载并校验 sha256（见
-# SB_VERSION/SB_SHA256_*），只装 sing-box 本体一个二进制。
+#       （旧 --proto px/mxpx/https 同 mx；--proto reality/all 请用
+#       install-reality.sh；--proto ss/vless 已移除报错）
+#   bash install-mx.sh update     更新脚本+mx-core（同菜单 7）
+#   bash install-mx.sh uninstall [mx|ss|vless]
+#       （mx=卸载 MX-HTTPS 节点，保留 mx 命令；ss/vless=只清理
+#       对应旧版服务残留；不带参数=全部卸载，连 mx 命令一起删；
+#       REALITY 卸载用 reality 脚本）
+# 默认端口 443（TCP + UDP 真 HTTP/3，混淆 QUIC 跳跃
+#   UDP 30000-30099），双栈监听，纯 IPv6 可用。装时避开已装
+#   REALITY 的端口（读 reality.env）与伪装站本机端口 8444。
 # 证书：节点域名一张 Let's Encrypt 证书（certbot HTTP-01 自动
 #   申请/续期，改域名时同步更新）；服务运行时走 80 端口 webroot
 #   申请，否则 certbot 用 standalone 占 80 申请。
@@ -36,7 +34,7 @@
 # mx-core-linux-amd64|arm64 并校验 sha256sums.txt，失败才拉
 # main 分支 tarball 源码编译）：
 #   server/install-mx.sh 本脚本
-#   core/                           MX 内核单二进制（子命令 https/version）
+#   core/                           MX 内核单二进制（子命令 https/version/decoy）
 #   evo/                            MX-HTTPS 协议源码（core 编译）
 #   源码目录不在仓库里时直接报错并指明缺哪个路径，不装半成品。
 # 特性：伪装网站（Home Media Center）+ 防主动探测 + 防爆破 + MTU 修复，
@@ -45,21 +43,13 @@
 set -euo pipefail
 
 BIN=${MX_BIN:-/usr/local/bin/mx-core}
-# MX-REALITY：sing-box 内核（官方固定版+sha256 校验）+ mx-core decoy 伪装站
-SB_BIN=${MX_SB_BIN:-/usr/local/bin/sing-box}
-SB_VERSION=${MX_SB_VERSION:-1.14.11}
-SB_SHA256_AMD64=4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec
-SB_SHA256_ARM64=ec4d676f4f92b6f75065eb9b8e5ea9a3f4181d0624ba1517b5bebd4409bf4182
-SB_BASE_URL=${MX_SB_BASE_URL:-https://github.com/SagerNet/sing-box/releases/download}
-REALITY_SVC=mx-reality
-DECOY_SVC=mx-decoy
+# 已装 MX-REALITY 的引用（只读：避端口、卸载/更新时保护它，不管理它）
 DECOY_PORT=${MX_DECOY_PORT:-8444}
 REALITY_DEFAULT_PORT=8443
 OLD_BIN=${MX_OLD_BIN:-${PX_BIN:-/usr/local/bin/px-node-server}}
 CFG_DIR=${MX_CFG_DIR:-${PX_CFG_DIR:-/usr/local/etc/px-node}}
 ENV_FILE=$CFG_DIR/node.env
 REALITY_ENV=$CFG_DIR/reality.env
-SB_CFG=$CFG_DIR/reality.json
 SVC=px-node
 # 旧版协议已移除（SS 与更早的 VLESS）：以下仅供清理旧服务残留
 # （cleanup_legacy_*），不再安装/查看/编辑。含各旧名时代的
@@ -185,23 +175,6 @@ print_node() { # 前缀
   echo "${GREEN}${pre}名称：$nm${RESET}"
   echo "${GREEN}${pre}节点链接：$(mx_link "$(env_get NODE_USER)" "$(env_get NODE_PASS)" "$d" "$pt" "$nm")${RESET}"
 }
-
-# MX-REALITY 节点链接：标准 vless://，第三方客户端直接导入
-reality_link() { # uuid 域名 端口 公钥 sid 名称
-  echo "vless://$1@$2:$3?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$2&fp=chrome&pbk=$4&sid=$5&type=tcp#$6"
-}
-print_reality_node() { # 前缀
-  local pre=$1 d pt nm
-  d=$(env_get_from "$REALITY_ENV" REALITY_DOMAIN)
-  pt=$(env_get_from "$REALITY_ENV" REALITY_PORT); pt=${pt:-$REALITY_DEFAULT_PORT}
-  nm=$(env_get_from "$REALITY_ENV" REALITY_NAME); nm=${nm:-${d%%.*}}
-  echo "${GREEN}${pre}协议：MX-REALITY${RESET}"
-  echo "${GREEN}${pre}域名：$d${RESET}"
-  echo "${GREEN}${pre}端口：$pt${RESET}"
-  echo "${GREEN}${pre}名称：$nm${RESET}"
-  echo "${GREEN}${pre}节点链接：$(reality_link "$(env_get_from "$REALITY_ENV" REALITY_UUID)" "$d" "$pt" "$(env_get_from "$REALITY_ENV" REALITY_PUB)" "$(env_get_from "$REALITY_ENV" REALITY_SID)" "$nm")${RESET}"
-}
-
 
 # 提问，回车保留原值：标签 原值，结果打到 stdout（提示走 stderr，不污染捕获）
 ask_keep() {
@@ -835,6 +808,7 @@ install_https_node() {
   [ -n "$DOMAIN" ] || DOMAIN=$(env_get NODE_DOMAIN)
   [ -n "$DOMAIN" ] || DOMAIN=$(env_get_from "$LEGACY_SS_ENV" SS_DOMAIN)
   [ -n "$DOMAIN" ] || DOMAIN=$(env_get_from "$LEGACY_VLESS_ENV" VLESS_DOMAIN)
+  [ -n "$DOMAIN" ] || DOMAIN=$(env_get_from "$REALITY_ENV" REALITY_DOMAIN)
   [ -n "$PORT" ] || PORT=$(env_get NODE_PORT)
   [ -n "$USER_NAME" ] || USER_NAME=$(env_get NODE_USER)
   [ -n "$PASS" ] || PASS=$(env_get NODE_PASS)
@@ -846,9 +820,7 @@ install_https_node() {
   fi
 
   # 交互提问（回车用默认值/沿用旧值）
-  if [ -n "${DOMAIN_PRESET:-}" ] && [ -n "$DOMAIN" ]; then
-    : # 全部安装已问过域名，不再问
-  elif [ -n "$DOMAIN" ]; then
+  if [ -n "$DOMAIN" ]; then
     DOMAIN=$(ask_keep "域名（须已解析到本机，回车沿用 $DOMAIN）" "$DOMAIN")
   else
     DOMAIN=$(ask_keep "域名（须已解析到本机，如 mx.example.org）" "")
@@ -877,6 +849,7 @@ install_https_node() {
     reality_port=$(env_get_from "$REALITY_ENV" REALITY_PORT)
     reality_port=${reality_port:-$REALITY_DEFAULT_PORT}
     [ "$PORT" -ne "$reality_port" ] || die "端口 $PORT 已被 MX-REALITY 占用，换一个端口"
+    [ "$PORT" -ne "$DECOY_PORT" ] || die "端口 $DECOY_PORT 是 MX-REALITY 伪装站本机端口，换一个端口"
   fi
 
   echo "证书验证走 HTTP-01，需要 80 端口公网可达（安全组/防火墙放行 80、$PORT 的 TCP 和 UDP，UDP 给 HTTP/3 用；混淆 QUIC 端口跳跃还要放行 UDP 30000-30099，没放行时 QUIC 传输不可用，MX-HTTPS/HTTP3 不受影响）。"
@@ -925,325 +898,6 @@ install_https_node() {
   echo "提醒：云防火墙/安全组放行 UDP $PORT（HTTP/3）和 UDP 30000-30099（混淆 QUIC 端口跳跃段）；跳跃段没放行时 QUIC 传输不可用，MX-HTTPS/HTTP3 不受影响。"
 }
 
-# ---- MX-REALITY（sing-box 内核）----
-# 下载官方 sing-box 固定版并校验 sha256，只装本体二进制。
-# 已装同版本直接跳过（更新时版本变了才重下）。
-download_singbox() {
-  local arch want got name
-  if [ -x "$SB_BIN" ] && "$SB_BIN" version 2>/dev/null | head -1 | grep -q "sing-box version $SB_VERSION"; then
-    return 0
-  fi
-  case "$(uname -m)" in
-    x86_64|amd64) arch=amd64; want=$SB_SHA256_AMD64 ;;
-    aarch64|arm64) arch=arm64; want=$SB_SHA256_ARM64 ;;
-    *) die "sing-box 不支持这个架构：$(uname -m)" ;;
-  esac
-  name=sing-box-$SB_VERSION-linux-$arch
-  [ -n "$TMP" ] || TMP=$(mktemp -d)
-  echo "下载 sing-box 内核 v$SB_VERSION（$arch）…"
-  if [ -n "${MX_SB_TARBALL:-}" ]; then
-    cp "$MX_SB_TARBALL" "$TMP/$name.tar.gz" || die "sing-box 本地包读取失败"
-  else
-    curl -fsSL --connect-timeout 15 --retry 3 --retry-delay 2 --max-time 600 \
-      "$SB_BASE_URL/v$SB_VERSION/$name.tar.gz" -o "$TMP/$name.tar.gz" \
-      || die "sing-box 下载失败，检查网络后重跑（已装节点不受影响）"
-  fi
-  if command -v sha256sum >/dev/null 2>&1; then
-    got=$(sha256sum "$TMP/$name.tar.gz" | awk '{ print $1 }')
-  else
-    got=$(openssl dgst -sha256 "$TMP/$name.tar.gz" | awk '{ print $NF }')
-  fi
-  [ "$got" = "$want" ] || die "sing-box 校验失败（sha256 不对），已拒绝安装"
-  rm -rf "$TMP/sb-extract"; mkdir -p "$TMP/sb-extract"
-  tar -xzf "$TMP/$name.tar.gz" -C "$TMP/sb-extract" || die "sing-box 解压失败"
-  [ -f "$TMP/sb-extract/$name/sing-box" ] || die "sing-box 包里没有本体二进制"
-  mkdir -p "$(dirname "$SB_BIN")"
-  install -m 755 "$TMP/sb-extract/$name/sing-box" "$SB_BIN" || die "写入 sing-box 失败（磁盘空间不足？）"
-  rm -rf "$TMP/sb-extract" "$TMP/$name.tar.gz"
-}
-
-# reality.env：值已校验（域名/uuid/密钥/sid 均无空格与 shell 元字符）
-write_reality_env() { # 域名 端口 名称 uuid 私钥 公钥 sid 证书 私钥文件
-  mkdir -p "$CFG_DIR"
-  cat > "$REALITY_ENV" <<EOF
-REALITY_DOMAIN=$1
-REALITY_PORT=$2
-REALITY_NAME=$3
-REALITY_UUID=$4
-REALITY_PRIV=$5
-REALITY_PUB=$6
-REALITY_SID=$7
-REALITY_CERT=$8
-REALITY_KEY=$9
-EOF
-  chmod 600 "$REALITY_ENV"
-}
-
-# sing-box 配置：VLESS+REALITY+Vision，dest 是本机 decoy 伪装站
-# （自己域名证书、不跳转、TLS1.3+X25519+H2、SNI=域名）。
-write_reality_config() {
-  local d pt uuid priv sid
-  d=$(env_get_from "$REALITY_ENV" REALITY_DOMAIN)
-  pt=$(env_get_from "$REALITY_ENV" REALITY_PORT); pt=${pt:-$REALITY_DEFAULT_PORT}
-  uuid=$(env_get_from "$REALITY_ENV" REALITY_UUID)
-  priv=$(env_get_from "$REALITY_ENV" REALITY_PRIV)
-  sid=$(env_get_from "$REALITY_ENV" REALITY_SID)
-  mkdir -p "$CFG_DIR"
-  cat > "$SB_CFG" <<EOF
-{
-  "log": { "level": "warn" },
-  "inbounds": [
-    {
-      "type": "vless",
-      "tag": "mx-reality",
-      "listen": "::",
-      "listen_port": $pt,
-      "users": [ { "uuid": "$uuid", "flow": "xtls-rprx-vision" } ],
-      "tls": {
-        "enabled": true,
-        "server_name": "$d",
-        "reality": {
-          "enabled": true,
-          "handshake": { "server": "127.0.0.1", "server_port": $DECOY_PORT },
-          "private_key": "$priv",
-          "short_id": [ "$sid" ]
-        }
-      }
-    }
-  ],
-  "outbounds": [ { "type": "direct", "tag": "direct" } ]
-}
-EOF
-  chmod 600 "$SB_CFG"
-  if [ -x "$SB_BIN" ]; then
-    "$SB_BIN" check -c "$SB_CFG" >/dev/null 2>&1 \
-      || die "sing-box 配置校验失败，未启动（检查端口/域名）"
-  fi
-}
-
-write_reality_services() {
-  local d cert key
-  d=$(env_get_from "$REALITY_ENV" REALITY_DOMAIN)
-  cert=$(env_get_from "$REALITY_ENV" REALITY_CERT)
-  key=$(env_get_from "$REALITY_ENV" REALITY_KEY)
-  write_service_for "$DECOY_SVC" "$BIN" \
-    "decoy -listen 127.0.0.1:$DECOY_PORT -domain $d -cert $cert -key $key" \
-    "$REALITY_ENV" "MX-REALITY decoy site"
-  write_service_for "$REALITY_SVC" "$SB_BIN" "run -c $SB_CFG" \
-    "$REALITY_ENV" "MX-REALITY node server (sing-box)"
-}
-
-restart_reality_verify() {
-  restart_verify "$DECOY_SVC" "MX-REALITY 伪装站" || return 1
-  restart_verify "$REALITY_SVC" MX-REALITY || return 1
-}
-
-# REALITY 证书：已有 LE 证书直接同步；没有就申请（MX-HTTPS 在跑
-# 走 webroot，否则 standalone 占 80），成功后换真证书重启两服务。
-ensure_cert_reality() {
-  local domain=$1
-  if [ -f "$LE_DIR/live/$domain/fullchain.pem" ]; then
-    env_set "$REALITY_ENV" REALITY_CERT "$LE_DIR/live/$domain/fullchain.pem"
-    env_set "$REALITY_ENV" REALITY_KEY "$LE_DIR/live/$domain/privkey.pem"
-    write_reality_services
-    restart_reality_verify || true
-    echo "证书已由 certbot 管理，自动续期。"
-    return 0
-  fi
-  echo "申请证书（$domain）..."
-  if issue_cert "$domain" "$EMAIL"; then
-    env_set "$REALITY_ENV" REALITY_CERT "$LE_DIR/live/$domain/fullchain.pem"
-    env_set "$REALITY_ENV" REALITY_KEY "$LE_DIR/live/$domain/privkey.pem"
-    write_reality_services
-    restart_reality_verify || true
-    echo "证书已由 certbot 管理，自动续期。"
-  else
-    echo "警告：证书申请失败，当前使用临时证书，伪装站证书不受信任。请检查域名解析和 80 端口放行后，在菜单选 5 编辑节点，一路回车即可重试。"
-  fi
-  if [ "$PKG" = apk ]; then
-    { crontab -l 2>/dev/null | grep -v 'certbot renew' || true
-      echo "17 3 * * * certbot renew --quiet"
-    } | crontab - || echo "警告：证书续期 cron 设置失败，请手动加 certbot renew 定时任务。"
-  fi
-}
-
-# 安装 MX-REALITY 节点：字段读全局 DOMAIN/PORT/NAME/EMAIL；
-# 重装沿用旧 uuid/密钥/sid，链接不失效。
-install_reality_node() {
-  detect_os
-  fix_mtu
-  tune_socket_buffers
-  local uuid priv pub sid conflict https_port
-  [ -n "$DOMAIN" ] || DOMAIN=$(env_get_from "$REALITY_ENV" REALITY_DOMAIN)
-  [ -n "$DOMAIN" ] || DOMAIN=$(env_get NODE_DOMAIN)
-  [ -n "$PORT" ] || PORT=$(env_get_from "$REALITY_ENV" REALITY_PORT)
-  [ -n "$NAME" ] || NAME=$(env_get_from "$REALITY_ENV" REALITY_NAME)
-  if [ -n "${DOMAIN_PRESET:-}" ] && [ -n "$DOMAIN" ]; then
-    : # 全部安装已问过域名，不再问
-  elif [ -n "$DOMAIN" ]; then
-    DOMAIN=$(ask_keep "域名（须已解析到本机，回车沿用 $DOMAIN）" "$DOMAIN")
-  else
-    DOMAIN=$(ask_keep "域名（须已解析到本机，如 mx.example.org）" "")
-  fi
-  PORT=$(ask_keep "端口（可自定义，回车默认 ${PORT:-$REALITY_DEFAULT_PORT}）" "${PORT:-$REALITY_DEFAULT_PORT}")
-  PORT=${PORT:-$REALITY_DEFAULT_PORT}
-  NAME=${NAME:-${DOMAIN%%.*}}
-  valid_domain "$DOMAIN" || die "域名不对：$DOMAIN（须是已解析到本机的域名）"
-  valid_port "$PORT" || die "端口不对：$PORT（1-65535）"
-  valid_name "$NAME" || die "名称不对：不能含空格和 # / ? 等符号"
-  conflict=$(port_conflict "$PORT") || die "$conflict"
-  [ "$PORT" -ne "$DECOY_PORT" ] || die "端口 $DECOY_PORT 是伪装站本机端口，换一个端口"
-  if https_installed; then
-    https_port=$(env_get NODE_PORT); https_port=${https_port:-$MX_DEFAULT_PORT}
-    [ "$PORT" -ne "$https_port" ] || die "端口 $PORT 已被 MX-HTTPS 占用，换一个端口"
-  fi
-  echo "证书验证走 HTTP-01，需要 80 端口公网可达（安全组/防火墙放行 80 和 $PORT 的 TCP）。"
-  progress 5 "准备安装 MX-REALITY"
-  prepare_install
-  progress 35 "下载 MX 内核（伪装站）"
-  build_core MX-HTTPS core . "$BIN"
-  progress 55 "下载 sing-box 内核"
-  download_singbox
-  # 凭据：重装沿用，新装现生成（每节点独立）
-  uuid=$(env_get_from "$REALITY_ENV" REALITY_UUID)
-  priv=$(env_get_from "$REALITY_ENV" REALITY_PRIV)
-  pub=$(env_get_from "$REALITY_ENV" REALITY_PUB)
-  sid=$(env_get_from "$REALITY_ENV" REALITY_SID)
-  if [ -z "$uuid" ]; then
-    uuid=$("$SB_BIN" generate uuid) || die "生成 uuid 失败"
-  fi
-  if [ -z "$priv" ] || [ -z "$pub" ]; then
-    local keys
-    keys=$("$SB_BIN" generate reality-keypair) || die "生成 REALITY 密钥失败"
-    priv=$(printf '%s\n' "$keys" | sed -n 's/^PrivateKey: //p')
-    pub=$(printf '%s\n' "$keys" | sed -n 's/^PublicKey: //p')
-    [ -n "$priv" ] && [ -n "$pub" ] || die "生成 REALITY 密钥失败"
-  fi
-  if [ -z "$sid" ]; then
-    sid=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n') || die "生成 short id 失败"
-  fi
-  progress 75 "写入配置"
-  pick_cert "$DOMAIN"
-  write_reality_env "$DOMAIN" "$PORT" "$NAME" "$uuid" "$priv" "$pub" "$sid" "$CERT" "$KEY"
-  write_reality_config
-  write_reality_services
-  progress 85 "启动服务"
-  restart_reality_verify || echo "警告：服务启动未确认，请检查端口是否被占用。"
-  progress 90 "处理证书"
-  ensure_cert_reality "$DOMAIN"
-  progress 95 "重启确认"
-  restart_reality_verify || true
-  progress 98 "收尾"
-  finish_install
-  progress 100 "MX-REALITY 安装完成"
-  echo ""
-  echo "MX-REALITY 安装完成（sing-box 内核）。"
-  print_reality_node "  "
-  echo ""
-  echo "提醒：云防火墙/安全组放行 TCP $PORT。链接用第三方客户端（Xray/sing-box 等）导入，MX 客户端不支持 MX-REALITY。"
-}
-
-# 全部安装：域名问一次，MX-HTTPS 443 + MX-REALITY 8443 顺序装
-install_all_nodes() {
-  detect_os
-  [ -n "$DOMAIN" ] || DOMAIN=$(env_get NODE_DOMAIN)
-  [ -n "$DOMAIN" ] || DOMAIN=$(env_get_from "$REALITY_ENV" REALITY_DOMAIN)
-  if [ -n "$DOMAIN" ]; then
-    DOMAIN=$(ask_keep "域名（须已解析到本机，回车沿用 $DOMAIN）" "$DOMAIN")
-  else
-    DOMAIN=$(ask_keep "域名（须已解析到本机，如 mx.example.org）" "")
-  fi
-  valid_domain "$DOMAIN" || die "域名不对：$DOMAIN（须是已解析到本机的域名）"
-  DOMAIN_PRESET=1
-  PORT=$MX_DEFAULT_PORT
-  install_https_node
-  PORT=$REALITY_DEFAULT_PORT
-  NAME=""
-  install_reality_node
-  DOMAIN_PRESET=""
-}
-
-show_reality_node() {
-  if ! reality_installed; then
-    echo "MX-REALITY 还没安装，先选 2 安装MX-REALITY。"
-    return 0
-  fi
-  print_reality_node ""
-}
-
-# 编辑 MX-REALITY：域名/端口/名称，回车保留；uuid/密钥/sid 不变
-edit_reality_node() {
-  local d pt nm nd npt nnm conflict https_port restarted
-  if ! reality_installed; then
-    echo "MX-REALITY 还没安装，先选 2 安装MX-REALITY。"
-    return 0
-  fi
-  detect_os
-  d=$(env_get_from "$REALITY_ENV" REALITY_DOMAIN)
-  pt=$(env_get_from "$REALITY_ENV" REALITY_PORT); pt=${pt:-$REALITY_DEFAULT_PORT}
-  nm=$(env_get_from "$REALITY_ENV" REALITY_NAME); nm=${nm:-${d%%.*}}
-  echo "当前节点："
-  print_reality_node "  "
-  echo "逐项修改，回车保留原值。"
-  nd=$(ask_keep "域名（回车保留 $d）" "$d")
-  npt=$(ask_keep "端口（可自定义，回车保留 $pt）" "$pt")
-  nnm=$(ask_keep "名称（回车保留 $nm）" "$nm")
-  valid_domain "$nd" || { echo "域名不对，未修改。"; return 0; }
-  valid_port "$npt" || { echo "端口不对，未修改。"; return 0; }
-  valid_name "$nnm" || { echo "名称不对，未修改。"; return 0; }
-  conflict=$(port_conflict "$npt") || { echo "$conflict，未修改。"; return 0; }
-  [ "$npt" -ne "$DECOY_PORT" ] || { echo "端口 $DECOY_PORT 是伪装站本机端口，未修改。"; return 0; }
-  if https_installed; then
-    https_port=$(env_get NODE_PORT); https_port=${https_port:-$MX_DEFAULT_PORT}
-    [ "$npt" -ne "$https_port" ] || { echo "端口 $npt 已被 MX-HTTPS 占用，未修改。"; return 0; }
-  fi
-  env_set "$REALITY_ENV" REALITY_DOMAIN "$nd"
-  env_set "$REALITY_ENV" REALITY_PORT "$npt"
-  env_set "$REALITY_ENV" REALITY_NAME "$nnm"
-  pick_cert "$nd"
-  env_set "$REALITY_ENV" REALITY_CERT "$CERT"
-  env_set "$REALITY_ENV" REALITY_KEY "$KEY"
-  write_reality_config
-  write_reality_services
-  restart_reality_verify || true
-  EMAIL=""
-  ensure_cert_reality "$nd"
-  restarted=1
-  restart_reality_verify || restarted=0
-  install_shortcut
-  echo ""
-  if [ "$restarted" = 1 ]; then
-    echo "编辑完成，服务已重启。"
-  else
-    echo "编辑已保存，服务未重启成功。"
-  fi
-  print_reality_node "  "
-}
-
-# 卸载 MX-REALITY：停删两服务、配置与 sing-box；mx-core 与证书
-# 若 MX-HTTPS 还在用同域名则保留。保留 mx 命令。
-uninstall_reality_node() {
-  local domain
-  domain=$(env_get_from "$REALITY_ENV" REALITY_DOMAIN)
-  if ! reality_installed && [ ! -f "$SB_CFG" ]; then
-    echo "MX-REALITY 还没安装，不用卸载。"
-    return 0
-  fi
-  stop_service_for "$REALITY_SVC"
-  stop_service_for "$DECOY_SVC"
-  rm -f "$REALITY_ENV" "$SB_CFG" "$SB_BIN"
-  if ! https_installed; then
-    rm -f "$BIN"
-    if [ -n "$domain" ]; then
-      rm -f "$CFG_DIR/temp.crt" "$CFG_DIR/temp.key"
-      if command -v certbot >/dev/null 2>&1; then
-        certbot delete --cert-name "$domain" --non-interactive 2>/dev/null || true
-      fi
-    fi
-  fi
-  echo "已卸载 MX-REALITY 节点（服务、sing-box 内核与配置已删除；mx 命令保留）"
-}
-
 # ---- 查看 / 编辑 MX-HTTPS ----
 show_https_node() {
   if ! https_installed; then
@@ -1278,6 +932,7 @@ edit_https_node() {
     reality_port=$(env_get_from "$REALITY_ENV" REALITY_PORT)
     reality_port=${reality_port:-$REALITY_DEFAULT_PORT}
     [ "$npt" -ne "$reality_port" ] || { echo "端口 $npt 已被 MX-REALITY 占用，未修改。"; return 0; }
+    [ "$npt" -ne "$DECOY_PORT" ] || { echo "端口 $npt 是 MX-REALITY 伪装站本机端口，未修改。"; return 0; }
   fi
   u=$(env_get NODE_USER); pw=$(env_get NODE_PASS)
   nu=$(ask_keep "账号（回车保留 $u）" "$u")
@@ -1333,7 +988,7 @@ uninstall_https_node() {
       certbot delete --cert-name "$domain" --non-interactive 2>/dev/null || true
     fi
   fi
-  echo "已卸载 MX-HTTPS 节点（服务、配置与旧协议残留已删除；mx 命令保留，输入 mx 可重新安装）"
+  echo "已卸载 MX-HTTPS 节点（服务、配置与旧协议残留已删除；mx 命令保留，输入 mx 可重新安装；MX-REALITY 不受影响）"
 }
 
 # 只清某个已移除协议的残留（uninstall ss|vless）：现行节点
@@ -1346,40 +1001,49 @@ uninstall_legacy() { # ss|vless
   echo "已清理旧版 $1 服务残留（服务、二进制、配置已删除；现行节点与 mx 命令保留）"
 }
 
-# 卸载脚本/全部卸载：完整清理，两协议服务/二进制/配置/证书/
-# mx 命令全清，并清旧版已移除协议残留、ACME webroot、续期
-# cron、MTU/BBR 配置（与 uninstall-mx.sh 同范围）。确认回车
+# 卸载脚本/全部卸载：只删 MX-HTTPS（服务/配置/mx 命令/旧协议
+# 残留）。已装 MX-REALITY 时它的服务、reality.env/reality.json、
+# sing-box、mx-core（伪装站在用）、同域名证书、ACME webroot 与
+# 系统调优全部保留，REALITY 由 reality 脚本自己管。确认回车
 # =是；取消返回 1。
 uninstall_full() {
-  local d domains="" f ans cron_now
+  local d domains="" f ans cron_now reality_domain=""
   # 安全护栏：目录变量异常时拒绝递归删除
   for d in "$CFG_DIR" "$ACME_WEBROOT"; do
     case "$d" in ''|/|/usr|/etc|/var|/usr/local|/var/www)
       die "目录异常（$d），拒绝卸载删除" ;;
     esac
   done
-  printf '将全部卸载：MX-HTTPS 与 MX-REALITY 节点、sing-box 内核、旧版协议残留（含旧 SS 服务）、配置、证书、mx/px/mxpx 命令全部删除（与「卸载节点」不同，卸载后 mx 命令也没了），确认？[Y/n] '
+  printf '将全部卸载 MX-HTTPS：节点、旧版协议残留（含旧 SS 服务）、配置、mx/px/mxpx 命令全部删除（MX-REALITY 不受影响，由 reality 脚本管理），确认？[Y/n] '
   read -r ans || ans=""
   case "$ans" in n|N|no|NO|No) echo "已取消。"; return 1 ;; esac
 
-  # 先收集节点域名（删配置前），证书只删这些域名
-  for f in "$ENV_FILE" "$REALITY_ENV" "$LEGACY_SS_ENV" "$LEGACY_VLESS_ENV"; do
+  # 先收集本脚本节点域名（删配置前），证书只删这些域名；
+  # 与 REALITY 同域名时证书是它伪装站在用的，不删。
+  reality_domain=$(env_get_from "$REALITY_ENV" REALITY_DOMAIN)
+  for f in "$ENV_FILE" "$LEGACY_SS_ENV" "$LEGACY_VLESS_ENV"; do
     [ -f "$f" ] || continue
     d=$(sed -n 's/^[A-Z_]*DOMAIN=//p' "$f" | head -1 | tr -d '"'\'" \r")
     case " $domains " in *" $d "*) ;; *) [ -n "$d" ] && domains="$domains $d" ;; esac
   done
 
   stop_service
-  stop_service_for "$REALITY_SVC"
-  stop_service_for "$DECOY_SVC"
   cleanup_legacy_all
-  rm -f "$BIN" "$OLD_BIN" "$SB_BIN"
-  rm -rf "$CFG_DIR"
+  rm -f "$OLD_BIN"
+  # mx-core 是 REALITY 伪装站的二进制，它还在就不删
+  reality_installed || rm -f "$BIN"
+  if reality_installed; then
+    # 共用配置目录只删自己的文件，reality.env/reality.json 保留
+    rm -f "$ENV_FILE"
+  else
+    rm -rf "$CFG_DIR"
+  fi
   rm -f "$SHORTCUT" "$SHORTCUT_ALIAS" "$SHORTCUT_ALIAS_OLD"
 
-  # 证书：只删节点域名那张（certbot 优先，没有 certbot 时手动删该域名目录）
+  # 证书：只删本脚本节点域名那张（与 REALITY 同域名则保留）
   for d in $domains; do
     case "$d" in ''|*/*|*..*) continue ;; esac
+    if reality_installed && [ "$d" = "$reality_domain" ]; then continue; fi
     if command -v certbot >/dev/null 2>&1; then
       certbot delete --cert-name "$d" --non-interactive >/dev/null 2>&1 || true
     fi
@@ -1387,73 +1051,58 @@ uninstall_full() {
     rm -f "$LE_DIR/renewal/$d.conf"
   done
 
-  # ACME webroot
-  rm -rf "$ACME_WEBROOT"
+  # 以下共享项 REALITY 还在时保留（它的证书续期/调优还在用）
+  if ! reality_installed; then
+    # ACME webroot
+    rm -rf "$ACME_WEBROOT"
 
-  # Alpine certbot 续期 cron：只删脚本加的那一行
-  if command -v crontab >/dev/null 2>&1; then
-    cron_now=$(crontab -l 2>/dev/null || true)
-    if printf '%s\n' "$cron_now" | grep -qx '17 3 \* \* \* certbot renew --quiet'; then
-      printf '%s\n' "$cron_now" | grep -vx '17 3 \* \* \* certbot renew --quiet' | crontab - 2>/dev/null || true
+    # Alpine certbot 续期 cron：只删脚本加的那一行
+    if command -v crontab >/dev/null 2>&1; then
+      cron_now=$(crontab -l 2>/dev/null || true)
+      if printf '%s\n' "$cron_now" | grep -qx '17 3 \* \* \* certbot renew --quiet'; then
+        printf '%s\n' "$cron_now" | grep -vx '17 3 \* \* \* certbot renew --quiet' | crontab - 2>/dev/null || true
+      fi
     fi
-  fi
 
-  # MTU：删配置，dhcpcd 被注释的 interface_mtu 还原
-  rm -f "$MTU_CONF"
-  if [ -f "$DHCPCD_CONF" ] && grep -q '^#option interface_mtu' "$DHCPCD_CONF"; then
-    sed -i 's/^#option interface_mtu/option interface_mtu/' "$DHCPCD_CONF" 2>/dev/null || true
-    rm -f "$DHCPCD_CONF.bak-px-mtu"
-  fi
+    # MTU：删配置，dhcpcd 被注释的 interface_mtu 还原
+    rm -f "$MTU_CONF"
+    if [ -f "$DHCPCD_CONF" ] && grep -q '^#option interface_mtu' "$DHCPCD_CONF"; then
+      sed -i 's/^#option interface_mtu/option interface_mtu/' "$DHCPCD_CONF" 2>/dev/null || true
+      rm -f "$DHCPCD_CONF.bak-px-mtu"
+    fi
 
-  # BBR：内容与脚本写入完全一致才删（用户自己改过的不动）
-  if [ -f "$BBR_CONF" ] && [ "$(cat "$BBR_CONF")" = "net.core.default_qdisc = fq
+    # BBR：内容与脚本写入完全一致才删（用户自己改过的不动）
+    if [ -f "$BBR_CONF" ] && [ "$(cat "$BBR_CONF")" = "net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr" ]; then
-    rm -f "$BBR_CONF"
-  fi
+      rm -f "$BBR_CONF"
+    fi
 
-  # UDP 缓冲上限：同理，内容与脚本写入完全一致才删
-  if [ -f "$MX_SYSCTL_CONF" ] && [ "$(cat "$MX_SYSCTL_CONF")" = "net.core.rmem_max = 16777216
+    # UDP 缓冲上限：同理，内容与脚本写入完全一致才删
+    if [ -f "$MX_SYSCTL_CONF" ] && [ "$(cat "$MX_SYSCTL_CONF")" = "net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
 net.ipv4.tcp_rmem = 4096 87380 16777216
 net.ipv4.tcp_wmem = 4096 65536 16777216" ]; then
-    rm -f "$MX_SYSCTL_CONF"
+      rm -f "$MX_SYSCTL_CONF"
+    fi
   fi
 
-  echo "已全部卸载：MX-HTTPS 与 MX-REALITY 服务、二进制（含 sing-box）、配置、证书、mx/px/mxpx 命令、旧版协议残留（含旧 SS 服务）及相关配置全部删除。"
-}
-
-# 查看/编辑/卸载按协议子菜单：动作名
-proto_submenu() {
-  local action=$1 choice
-  echo "1. MX-HTTPS"
-  echo "2. MX-REALITY"
-  echo "3. 返回"
-  printf "请选择 [1-3]: "
-  read -r choice || return 0
-  case "$choice" in
-    1) case "$action" in
-         show) show_https_node ;;
-         edit) ( edit_https_node ) || echo "编辑未完成，看上面错误。" ;;
-         uninstall) ( uninstall_https_node ) || echo "卸载未完成，看上面错误。" ;;
-       esac ;;
-    2) case "$action" in
-         show) show_reality_node ;;
-         edit) ( edit_reality_node ) || echo "编辑未完成，看上面错误。" ;;
-         uninstall) ( uninstall_reality_node ) || echo "卸载未完成，看上面错误。" ;;
-       esac ;;
-    3) ;;
-    *) echo "输入不对，请输入 1-3" ;;
-  esac
+  echo "已全部卸载 MX-HTTPS：服务、配置、mx/px/mxpx 命令、旧版协议残留（含旧 SS 服务）已删除。MX-REALITY 不受影响（由 reality 脚本管理）。"
 }
 
 # 更新（菜单 7 / update 参数）：脚本本身（本地 mx 命令）+
-# mx-core 核心 + sing-box 内核一起换最新，停删旧 SS 等已移除
-# 协议残留，两服务强制重启并验证；凭据/端口/域名/链接不变
-# （不动 env 配置）。
+# mx-core 核心一起换最新，停删旧 SS 等已移除协议残留，
+# MX-HTTPS 服务强制重启并验证；凭据/端口/域名/链接不变
+# （不动 env 配置）。MX-REALITY 不更新、不重启（reality
+# 脚本管；mx-core 二进制换新后伪装站旧进程继续跑，
+# 下次 reality 更新/重启时用新核心）。
 update_all() {
   local rc=0
-  if ! https_installed && ! reality_installed && [ ! -f "$LEGACY_SS_ENV" ]; then
-    echo "还没安装节点，请先选 1 或 2 安装，再更新。"
+  if ! https_installed && [ ! -f "$LEGACY_SS_ENV" ]; then
+    if reality_installed; then
+      echo "MX-HTTPS 还没安装（只有 MX-REALITY，请用 reality 命令更新它）；先选 1 安装MX-HTTPS，再更新。"
+    else
+      echo "还没安装节点，请先选 1 安装MX-HTTPS，再更新。"
+    fi
     return 1
   fi
   command -v curl >/dev/null 2>&1 || install_deps
@@ -1473,12 +1122,6 @@ update_all() {
   # 核心 mx-core 本身有护栏不删）。在重启服务之前做，
   # 旧服务占的端口先释放。
   cleanup_legacy_all
-  if reality_installed; then
-    echo "正在更新 sing-box 内核…"
-    download_singbox || rc=1
-    write_reality_config
-    write_reality_services
-  fi
   echo "正在更新脚本…"
   mkdir -p "$(dirname "$SHORTCUT")" 2>/dev/null || true
   if curl -fsSL --connect-timeout 15 --retry 3 --retry-delay 2 --max-time 60 \
@@ -1499,13 +1142,8 @@ update_all() {
   if https_installed; then
     echo "正在重启 MX-HTTPS 服务…"
     restart_verify "$SVC" MX-HTTPS || rc=1
-  fi
-  if reality_installed; then
-    echo "正在重启 MX-REALITY 服务…"
-    restart_reality_verify || rc=1
-  fi
-  if ! https_installed && ! reality_installed; then
-    echo "旧 SS 残留已清理；还没装节点，请选 1 或 2 安装。"
+  else
+    echo "旧 SS 残留已清理；MX-HTTPS 还没装，请选 1 安装。"
     rc=1
   fi
   # 版本证据：核心 version 子命令 + sha256 前 12 位，
@@ -1518,11 +1156,8 @@ update_all() {
     core_sha=$(openssl dgst -sha256 "$BIN" 2>/dev/null | awk '{ print substr($NF, 1, 12) }')
   fi
   echo "核心版本：$core_ver（sha256:${core_sha:-未知}…）"
-  if reality_installed && [ -x "$SB_BIN" ]; then
-    echo "sing-box 版本：$("$SB_BIN" version 2>/dev/null | head -1)"
-  fi
   if [ "$rc" = 0 ]; then
-    echo "更新完成：脚本和核心已是最新，凭据/端口/域名/链接不变。"
+    echo "更新完成：脚本和核心已是最新，凭据/端口/域名/链接不变。MX-REALITY 未动。"
   else
     echo "更新已执行，但有警告，看上面提示；凭据/端口/域名/链接不变。"
   fi
@@ -1533,35 +1168,29 @@ menu() {
   local choice
   while true; do
     echo ""
-    echo "MX 节点管理（MX-HTTPS + MX-REALITY）"
+    echo "MX 节点管理（MX-HTTPS）"
     echo "1. 安装MX-HTTPS"
-    echo "2. 安装MX-REALITY"
-    echo "3. 全部安装"
-    echo "4. 查看节点"
-    echo "5. 编辑节点"
-    echo "6. 卸载节点（保留 mx 命令）"
+    echo "2. 查看节点"
+    echo "3. 编辑节点"
+    echo "4. 卸载节点（保留 mx 命令）"
+    echo "5. 卸载脚本/全部卸载（连 mx 命令一起删，REALITY 不受影响）"
+    echo "6. 开启BBR"
     echo "7. 更新"
     echo "8. 退出脚本"
-    echo "9. 开启BBR"
-    echo "10. 卸载脚本/全部卸载（连 mx 命令一起删）"
-    printf "请选择 [1-10]: "
+    printf "请选择 [1-8]: "
     read -r choice || exit 0
     case "$choice" in
       1) ( DOMAIN="" PORT="" USER_NAME="" PASS="" EMAIL="" NAME=""; install_https_node ) \
            || echo "安装未完成，看上面错误；改好后重新选 1。" ;;
-      2) ( DOMAIN="" PORT="" EMAIL="" NAME=""; install_reality_node ) \
-           || echo "安装未完成，看上面错误；改好后重新选 2。" ;;
-      3) ( DOMAIN="" PORT="" USER_NAME="" PASS="" EMAIL="" NAME=""; install_all_nodes ) \
-           || echo "安装未完成，看上面错误；改好后重新选 3。" ;;
-      4) proto_submenu show ;;
-      5) proto_submenu edit ;;
-      6) proto_submenu uninstall ;;
+      2) show_https_node ;;
+      3) ( edit_https_node ) || echo "编辑未完成，看上面错误。" ;;
+      4) ( uninstall_https_node ) || echo "卸载未完成，看上面错误。" ;;
+      5) # 全部卸载成功后 mx 命令已删，直接退出脚本；取消则回菜单
+         if ( uninstall_full ); then exit 0; fi ;;
+      6) ( enable_bbr ) || echo "开启BBR失败，看上面错误。" ;;
       7) ( update_all ) || echo "更新未完成，看上面错误。" ;;
       8) exit 0 ;;
-      9) ( enable_bbr ) || echo "开启BBR失败，看上面错误。" ;;
-      10) # 全部卸载成功后 mx 命令已删，直接退出脚本；取消则回菜单
-         if ( uninstall_full ); then exit 0; fi ;;
-      *) echo "输入不对，请输入 1-10" ;;
+      *) echo "输入不对，请输入 1-8" ;;
     esac
   done
 }
@@ -1569,13 +1198,12 @@ menu() {
 usage() {
   echo "用法："
   echo "  bash install-mx.sh            进编号菜单（安装后输入 mx 进菜单，旧 px/mxpx 也可）"
-  echo "  bash install-mx.sh --proto mx|reality|all [--domain 域名] [--port 端口] [--user 账号] [--pass 密码] [--email 邮箱] [--name 节点名]"
-  echo "      mx=MX-HTTPS（旧 px/mxpx/https 同 mx）；reality=MX-REALITY（sing-box 内核）；all=两个都装；SS 已移除，--proto ss 直接报错"
-  echo "  bash install-mx.sh update     更新脚本+核心+sing-box、停删旧 SS 残留并重启服务（凭据/链接不变）"
-  echo "  bash install-mx.sh uninstall [mx|reality|ss|vless]"
-  echo "      mx=卸载 MX-HTTPS 节点，reality=卸载 MX-REALITY 节点（都保留 mx 命令）；"
-  echo "      ss/vless=只清理对应旧版服务残留；不带参数=全部卸载，连 mx 命令一起删"
-  echo "默认端口：MX-HTTPS $MX_DEFAULT_PORT（TCP+UDP 真 HTTP/3，混淆 QUIC 跳跃 UDP 30000-30099），MX-REALITY $REALITY_DEFAULT_PORT（TCP，双栈监听）"
+  echo "  bash install-mx.sh [--proto mx] [--domain 域名] [--port 端口] [--user 账号] [--pass 密码] [--email 邮箱] [--name 节点名]"
+  echo "      只装 MX-HTTPS（旧 px/mxpx/https 同 mx）；MX-REALITY 用单独脚本 install-reality.sh（命令 reality）；SS 已移除，--proto ss 直接报错"
+  echo "  bash install-mx.sh update     更新脚本+mx-core、停删旧 SS 残留并重启服务（凭据/链接不变，REALITY 不动）"
+  echo "  bash install-mx.sh uninstall [mx|ss|vless]"
+  echo "      mx=卸载 MX-HTTPS 节点（保留 mx 命令）；ss/vless=只清理对应旧版服务残留；不带参数=全部卸载，连 mx 命令一起删（REALITY 不受影响）"
+  echo "默认端口：MX-HTTPS $MX_DEFAULT_PORT（TCP+UDP 真 HTTP/3，混淆 QUIC 跳跃 UDP 30000-30099）"
 }
 
 ARG_COUNT=$#
@@ -1587,9 +1215,9 @@ if [ "$ARG_COUNT" -ge 1 ] && [ "$1" = "uninstall" ]; then
   case "${2:-}" in
     ""|all) uninstall_full ;;
     mx|px|mxpx|https) uninstall_https_node ;;
-    reality) uninstall_reality_node ;;
+    reality) die "MX-REALITY 由单独脚本管理：输入 reality 进菜单卸载，或跑 install-reality.sh uninstall reality" ;;
     ss|vless) uninstall_legacy "$2" ;;
-    *) usage >&2; die "未知协议 ${2:-}（mx/reality 卸节点保留 mx 命令；ss/vless 仅清旧残留；不带参数全部卸载）" ;;
+    *) usage >&2; die "未知协议 ${2:-}（mx 卸节点保留 mx 命令；ss/vless 仅清旧残留；不带参数全部卸载）" ;;
   esac
   exit 0
 fi
@@ -1599,7 +1227,7 @@ PROTO=mx DOMAIN="" PORT="" USER_NAME="" PASS="" EMAIL="" NAME=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --dest|--sni)
-      die "$1 不用填：MX-REALITY 伪装站用自己域名，SNI 自动与域名匹配" ;;
+      die "$1 不用填：本脚本只装 MX-HTTPS；MX-REALITY 用 install-reality.sh，伪装站用自己域名、SNI 自动匹配" ;;
     --proto|--domain|--port|--user|--pass|--email|--name)
       [ $# -ge 2 ] || die "参数 $1 缺少值"
       case "$1" in
@@ -1617,19 +1245,14 @@ while [ $# -gt 0 ]; do
 done
 case "$PROTO" in
   px|mxpx|https|mx) PROTO=mx ;;
-  reality) PROTO=reality ;;
-  all) PROTO=all ;;
-  ss|vless) usage >&2; die "SS 已移除（--proto mx=MX-HTTPS，--proto reality=MX-REALITY，--proto all=两个都装）；清旧残留用 uninstall ss" ;;
-  *) usage >&2; die "未知协议 $PROTO（--proto mx|reality|all）" ;;
+  reality|all) usage >&2; die "MX-REALITY 已拆单独脚本：bash <(curl -fsSL https://raw.githubusercontent.com/bestmiao/mx/main/server/install-reality.sh 2>/dev/null || wget -qO- https://raw.githubusercontent.com/bestmiao/mx/main/server/install-reality.sh)" ;;
+  ss|vless) usage >&2; die "SS 已移除（本脚本只装 MX-HTTPS，MX-REALITY 用 install-reality.sh）；清旧残留用 uninstall ss" ;;
+  *) usage >&2; die "未知协议 $PROTO（--proto mx）" ;;
 esac
 
 # 无参数进编号菜单；带参数直接安装
 if [ "$ARG_COUNT" -eq 0 ]; then
   menu
-elif [ "$PROTO" = reality ]; then
-  install_reality_node
-elif [ "$PROTO" = all ]; then
-  install_all_nodes
 else
   install_https_node
 fi
