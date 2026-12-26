@@ -10,7 +10,7 @@
 #      443；目标域名本机严格校验不跳转、TLS1.3、X25519、
 #      H2、SNI 与证书匹配，连接地址与 SNI 分开保存。
 # 用法：
-#   无参数运行进编号菜单；安装后输入 sb 进菜单
+#   无参数运行进编号菜单；安装后输入 mx 进菜单
 #   安装默认开启 BBR+fq 并持久化，不用手动选菜单（菜单 6 可重开）
 #   主菜单：1 安装 / 2 查看节点 / 3 编辑节点 / 4 卸载节点 /
 #         5 卸载脚本 / 6 开启BBR /
@@ -25,8 +25,8 @@
 #       uuid/密钥/short id）
 #   bash install-reality.sh update   更新脚本+所选内核+mx-decoy（同菜单 7）
 #   bash install-reality.sh uninstall [reality]
-#       （reality=卸载节点，保留 sb 命令；不带参数=全部
-#       卸载，连 sb 命令一起删）
+#       （reality=卸载节点，保留 mx 命令；不带参数=全部
+#       卸载，连 mx 命令一起删）
 # 默认端口 8443（可手填，如填 443），TCP 双栈监听，
 #   纯 IPv6 可用。装时避开 80 与伪装站本机端口 8444。
 # 内核：官方 Release 固定版本下载并校验 sha256，只装所选
@@ -65,8 +65,9 @@ CFG_DIR=${MX_CFG_DIR:-${PX_CFG_DIR:-/usr/local/etc/px-node}}
 REALITY_ENV=$CFG_DIR/reality.env
 SB_CFG=$CFG_DIR/reality.json
 ACME_WEBROOT=${MX_ACME_WEBROOT:-${PX_ACME_WEBROOT:-/var/www/acme}}
-SHORTCUT=${MX_REALITY_SHORTCUT:-/usr/local/bin/sb}
-SHORTCUT_OLD=${MX_REALITY_SHORTCUT_OLD:-/usr/local/bin/reality}
+SHORTCUT=${MX_REALITY_SHORTCUT:-/usr/local/bin/mx}
+SHORTCUT_OLD=${MX_REALITY_SHORTCUT_OLD:-/usr/local/bin/sb}
+SHORTCUT_OLD2=${MX_REALITY_SHORTCUT_OLD2:-/usr/local/bin/reality}
 BBR_CONF=${MX_BBR_CONF:-${PX_BBR_CONF:-/etc/sysctl.d/99-bbr.conf}}
 MTU_CONF=${MX_MTU_CONF:-${PX_MTU_CONF:-/etc/sysctl.d/99-px-mtu.conf}}
 MX_SYSCTL_CONF=${MX_SYSCTL_CONF:-/etc/sysctl.d/99-mx.conf}
@@ -498,17 +499,21 @@ EOF
   tune_socket_buffers
 }
 
-# 旧快捷键 reality 已改名 sb：确认是本脚本装的才删，避免误删同名文件。
+# 旧快捷键 sb/reality 已改名 mx：确认是本脚本装的才删，
+# 避免误删同名文件。
 remove_old_shortcut() {
-  [ -n "${SHORTCUT_OLD:-}" ] && [ "$SHORTCUT_OLD" != "$SHORTCUT" ] || return 0
-  if [ -f "$SHORTCUT_OLD" ] && grep -q 'MX-REALITY' "$SHORTCUT_OLD" 2>/dev/null; then
-    rm -f "$SHORTCUT_OLD" 2>/dev/null || true
-  fi
+  local old
+  for old in "${SHORTCUT_OLD:-}" "${SHORTCUT_OLD2:-}" /usr/bin/sb; do
+    [ -n "$old" ] && [ "$old" != "$SHORTCUT" ] || continue
+    if [ -f "$old" ] && grep -q 'MX-REALITY' "$old" 2>/dev/null; then
+      rm -f "$old" 2>/dev/null || true
+    fi
+  done
 }
 
-# 快捷键 sb：把本脚本装到 /usr/local/bin/sb，以后输入
-# sb 进菜单。一键运行/安装/编辑/更新时先装好，安装中途
-# 失败也能输入 sb 重试；只在卸载脚本时删除。
+# 快捷键 mx：把本脚本装到 /usr/local/bin/mx，以后输入
+# mx 进菜单。一键运行/安装/编辑/更新时先装好，安装中途
+# 失败也能输入 mx 重试；只在卸载脚本时删除。
 # 失败返回 1，调用方明确报错，不静默跳过。
 shortcut_ok() { # 文件：存在、可执行、是本脚本且语法正确
   [ -f "$1" ] && [ -x "$1" ] || return 1
@@ -519,10 +524,10 @@ shortcut_ok() { # 文件：存在、可执行、是本脚本且语法正确
 install_shortcut() {
   local src dst dir
   dir=$(dirname "$SHORTCUT")
-  mkdir -p "$dir" 2>/dev/null || { echo "错误：sb 快捷键安装失败（无法创建目录 $dir）" >&2; return 1; }
+  mkdir -p "$dir" 2>/dev/null || { echo "错误：mx 快捷键安装失败（无法创建目录 $dir）" >&2; return 1; }
   case "$0" in
     /dev/fd/*|/proc/self/fd/*|bash|sh|-bash|-sh)
-      # 一键管道运行时 $0 是 fd，从仓库重新拉一份装成 sb
+      # 一键管道运行时 $0 是 fd，从仓库重新拉一份装成 mx
       if curl -fsSL --connect-timeout 15 --retry 3 --retry-delay 2 --max-time 60 \
           https://raw.githubusercontent.com/bestmiao/mx/main/server/install-reality.sh \
           -o "$SHORTCUT.tmp" 2>/dev/null \
@@ -531,11 +536,11 @@ install_shortcut() {
         :
       else
         rm -f "$SHORTCUT.tmp"
-        echo "错误：sb 快捷键安装失败（拉取脚本失败，检查网络后重跑一键命令）" >&2
+        echo "错误：mx 快捷键安装失败（拉取脚本失败，检查网络后重跑一键命令）" >&2
         return 1
       fi ;;
     *)
-      [ -f "$0" ] || { echo "错误：sb 快捷键安装失败（找不到脚本文件 $0）" >&2; return 1; }
+      [ -f "$0" ] || { echo "错误：mx 快捷键安装失败（找不到脚本文件 $0）" >&2; return 1; }
       src=$(readlink -f "$0" 2>/dev/null || echo "$0")
       dst=$(readlink -f "$SHORTCUT" 2>/dev/null || echo "$SHORTCUT")
       if [ "$src" = "$dst" ]; then
@@ -545,22 +550,22 @@ install_shortcut() {
         :
       else
         rm -f "$SHORTCUT.tmp"
-        echo "错误：sb 快捷键安装失败（无法写入 $SHORTCUT）" >&2
+        echo "错误：mx 快捷键安装失败（无法写入 $SHORTCUT）" >&2
         return 1
       fi ;;
   esac
-  shortcut_ok "$SHORTCUT" || { echo "错误：sb 快捷键安装失败（$SHORTCUT 不可执行）" >&2; return 1; }
-  # 默认路径不在 PATH 时再装一份到 /usr/bin，保证直接输入 sb 能用
-  if [ "$SHORTCUT" = /usr/local/bin/sb ]; then
+  shortcut_ok "$SHORTCUT" || { echo "错误：mx 快捷键安装失败（$SHORTCUT 不可执行）" >&2; return 1; }
+  # 默认路径不在 PATH 时再装一份到 /usr/bin，保证直接输入 mx 能用
+  if [ "$SHORTCUT" = /usr/local/bin/mx ]; then
     case ":$PATH:" in
       *":/usr/local/bin:"*) ;;
       *)
-        if [ -w /usr/bin ] && cp "$SHORTCUT" /usr/bin/sb.tmp.$$ 2>/dev/null \
-          && chmod +x /usr/bin/sb.tmp.$$ && mv /usr/bin/sb.tmp.$$ /usr/bin/sb; then
+        if [ -w /usr/bin ] && cp "$SHORTCUT" /usr/bin/mx.tmp.$$ 2>/dev/null \
+          && chmod +x /usr/bin/mx.tmp.$$ && mv /usr/bin/mx.tmp.$$ /usr/bin/mx; then
           :
         else
-          rm -f /usr/bin/sb.tmp.$$
-          echo "错误：sb 快捷键已写入 $SHORTCUT，但该目录不在 PATH 且 /usr/bin 写入失败" >&2
+          rm -f /usr/bin/mx.tmp.$$
+          echo "错误：mx 快捷键已写入 $SHORTCUT，但该目录不在 PATH 且 /usr/bin 写入失败" >&2
           return 1
         fi ;;
     esac
@@ -569,7 +574,7 @@ install_shortcut() {
   return 0
 }
 ensure_shortcut() {
-  install_shortcut || die "sb 快捷键没装上，先解决上面错误再继续（节点未改动）"
+  install_shortcut || die "mx 快捷键没装上，先解决上面错误再继续（节点未改动）"
 }
 
 # ---- 无域名：地区与目标域名校验 ----
@@ -954,7 +959,7 @@ remove_old_core() {
   rm -f "$CFG_DIR/node.env" 2>/dev/null || true
 }
 
-# 安装收尾：BBR/调优+sb 快捷键+清理旧 mx-core 文件+删临时目录。
+# 安装收尾：BBR/调优+mx 快捷键+清理旧 mx-core 文件+删临时目录。
 finish_install() {
   # 新装默认开 BBR+fq（+MTU/缓冲调优，enable_bbr 内含）：
   # 以前只有菜单 6 和更新路径开，新节点跑默认 cubic，
@@ -1286,9 +1291,7 @@ choose_transport() {
   echo "" >&2
   echo "安装节点 · 选择协议" >&2
   echo "  1. Reality Vision" >&2
-  echo "     sing-box 内核，速度快，适合打游戏" >&2
   echo "  2. Reality XHTTP" >&2
-  echo "     Xray 内核，伪装强" >&2
   choice=$(ask_keep "请选择 [1-2]（回车 $defnum）" "$defnum")
   case "$choice" in
     1) TRANSPORT=vision ;;
@@ -1577,7 +1580,7 @@ edit_reality_node() {
 
 # 卸载 MX-REALITY 节点：停删两服务（mx-reality+mx-decoy）、
 # reality.env/reality.json、sing-box、mx-decoy 与节点证书，
-# 并清理旧 mx-core 文件。保留 sb 命令。
+# 并清理旧 mx-core 文件。保留 mx 命令。
 uninstall_reality_node() {
   local domain mode
   mode=$(reality_mode)
@@ -1602,12 +1605,12 @@ uninstall_reality_node() {
         ;;
     esac
   fi
-  echo "已卸载 MX-REALITY 节点（服务、内核、伪装站与配置已删除；sb 命令保留，输入 sb 可重新安装）"
+  echo "已卸载 MX-REALITY 节点（服务、内核、伪装站与配置已删除；mx 命令保留，输入 mx 可重新安装）"
 }
 
 # 卸载脚本/全部卸载：删 MX-REALITY 全部（两服务/sing-box/
 # mx-decoy/配置目录/证书/ACME webroot/续期 cron/MTU/BBR/
-# 缓冲调优/sb 命令），并清理旧 mx-core 文件。
+# 缓冲调优/mx 命令），并清理旧 mx-core 文件。
 # 确认回车=是；取消返回 1。
 uninstall_full() {
   local d domain="" ans cron_now
@@ -1617,7 +1620,7 @@ uninstall_full() {
       die "目录异常（$d），拒绝卸载删除" ;;
     esac
   done
-  printf '将全部卸载 MX-REALITY：节点、sing-box 内核、伪装站、配置、sb 命令全部删除，确认？[Y/n] '
+  printf '将全部卸载 MX-REALITY：节点、sing-box 内核、伪装站、配置、mx 命令全部删除，确认？[Y/n] '
   read -r ans || ans=""
   case "$ans" in n|N|no|NO|No) echo "已取消。"; return 1 ;; esac
 
@@ -1627,7 +1630,7 @@ uninstall_full() {
 
   stop_service_for "$REALITY_SVC"
   stop_service_for "$DECOY_SVC"
-  rm -f "$SB_BIN" "$XRAY_BIN" "$DECOY_BIN" "$SHORTCUT" /usr/bin/sb
+  rm -f "$SB_BIN" "$XRAY_BIN" "$DECOY_BIN" "$SHORTCUT" /usr/bin/mx
   remove_old_core
   remove_old_shortcut
   rm -rf "$CFG_DIR"
@@ -1677,7 +1680,7 @@ net.ipv4.tcp_wmem = 4096 65536 16777216" ]; then
     rm -f "$MX_SYSCTL_CONF"
   fi
 
-  echo "已全部卸载 MX-REALITY：服务、内核、伪装站、配置、sb 命令已删除。"
+  echo "已全部卸载 MX-REALITY：服务、内核、伪装站、配置、mx 命令已删除。"
 }
 
 # 更新（菜单 7 / update 参数）：脚本 + sing-box + decoy
@@ -1755,7 +1758,7 @@ menu() {
   ensure_shortcut
   while true; do
     echo ""
-    echo "sb · MX-REALITY"
+    echo "mx · MX-REALITY"
     echo "主菜单"
     echo "  1  安装"
     echo "  2  查看节点"
@@ -1784,7 +1787,7 @@ menu() {
 
 usage() {
   echo "用法："
-  echo "  bash install-reality.sh       进编号菜单（安装后输入 sb 进菜单）"
+  echo "  bash install-reality.sh       进编号菜单（安装后输入 mx 进菜单）"
   echo "  bash install-reality.sh [--transport vision|xhttp] --mode domain --domain 域名 [--port 端口] [--email 邮箱] [--name 节点名]"
   echo "      有域名：Home Media Center 伪装站"
   echo "  bash install-reality.sh [--transport vision|xhttp] --mode nodomain [--endpoint 连接地址] [--region SG] [--target 目标域名] [--port 端口] [--name 节点名]"
@@ -1792,7 +1795,7 @@ usage() {
   echo "      vision=Reality Vision（sing-box，默认）；xhttp=Reality XHTTP（Xray）"
   echo "  bash install-reality.sh update   更新脚本 + 所选内核 + decoy 并重启服务（凭据/链接不变）"
   echo "  bash install-reality.sh uninstall [reality]"
-  echo "      reality=卸载节点（保留 sb 命令）；不带参数=全部卸载，连 sb 命令一起删"
+  echo "      reality=卸载节点（保留 mx 命令）；不带参数=全部卸载，连 mx 命令一起删"
   echo "默认端口：MX-REALITY $REALITY_DEFAULT_PORT（TCP，双栈监听，可手填）"
 }
 
@@ -1805,7 +1808,7 @@ if [ "$ARG_COUNT" -ge 1 ] && [ "$1" = "uninstall" ]; then
   case "${2:-}" in
     ""|all) uninstall_full ;;
     reality) uninstall_reality_node ;;
-    *) usage >&2; die "未知协议 ${2:-}（reality 卸节点保留 sb 命令；不带参数全部卸载）" ;;
+    *) usage >&2; die "未知协议 ${2:-}（reality 卸节点保留 mx 命令；不带参数全部卸载）" ;;
   esac
   exit 0
 fi

@@ -11,7 +11,7 @@
 #   /usr/local/etc/px-node、节点域名证书、ACME webroot、
 #   Alpine certbot 续期 cron 行、MTU 配置与 dhcpcd
 #   interface_mtu 还原、BBR/缓冲配置（内容一致才删）、
-#   sb 命令、旧 mx-core 文件
+#   mx 命令、旧 mx-core 文件
 set -u
 
 DECOY_BIN=${MX_DECOY_BIN:-/usr/local/bin/mx-decoy}
@@ -20,8 +20,9 @@ SB_BIN=${MX_SB_BIN:-/usr/local/bin/sing-box}
 XRAY_BIN=${MX_XRAY_BIN:-/usr/local/bin/xray}
 CFG_DIR=${MX_CFG_DIR:-${PX_CFG_DIR:-/usr/local/etc/px-node}}
 ACME_WEBROOT=${MX_ACME_WEBROOT:-${PX_ACME_WEBROOT:-/var/www/acme}}
-SHORTCUT=${MX_REALITY_SHORTCUT:-/usr/local/bin/sb}
-SHORTCUT_OLD=${MX_REALITY_SHORTCUT_OLD:-/usr/local/bin/reality}
+SHORTCUT=${MX_REALITY_SHORTCUT:-/usr/local/bin/mx}
+SHORTCUT_OLD=${MX_REALITY_SHORTCUT_OLD:-/usr/local/bin/sb}
+SHORTCUT_OLD2=${MX_REALITY_SHORTCUT_OLD2:-/usr/local/bin/reality}
 BBR_CONF=${MX_BBR_CONF:-${PX_BBR_CONF:-/etc/sysctl.d/99-bbr.conf}}
 MTU_CONF=${MX_MTU_CONF:-${PX_MTU_CONF:-/etc/sysctl.d/99-px-mtu.conf}}
 MX_SYSCTL_CONF=${MX_SYSCTL_CONF:-/etc/sysctl.d/99-mx.conf}
@@ -45,7 +46,7 @@ for d in "$CFG_DIR" "$ACME_WEBROOT"; do
 done
 
 if [ "${1:-}" != "-y" ] && [ "${1:-}" != "--yes" ] && [ "${MX_UNINSTALL_YES:-}" != "1" ]; then
-  printf '将全部卸载 MX-REALITY（节点、sing-box 内核、伪装站、配置、sb 命令全删），确认？[Y/n] '
+  printf '将全部卸载 MX-REALITY（节点、sing-box 内核、伪装站、配置、mx 命令全删），确认？[Y/n] '
   read -r ans || ans=""
   case "$ans" in n|N|no|NO) echo "已取消。"; exit 0 ;; esac
 fi
@@ -82,15 +83,17 @@ done
 command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload >/dev/null 2>&1 || true
 
 # 二进制、配置、命令（含清理旧 mx-core 文件）
-rm -f "$SB_BIN" "$XRAY_BIN" "$DECOY_BIN" "$SHORTCUT" /usr/bin/sb
+rm -f "$SB_BIN" "$XRAY_BIN" "$DECOY_BIN" "$SHORTCUT" /usr/bin/mx
 if [ -n "${OLD_BIN:-}" ] && [ "$OLD_BIN" != "$DECOY_BIN" ]; then
   rm -f "$OLD_BIN"
 fi
-# 旧快捷键 reality 一并清（确认是本脚本装的才删）
-if [ -n "${SHORTCUT_OLD:-}" ] && [ "$SHORTCUT_OLD" != "$SHORTCUT" ] \
-   && [ -f "$SHORTCUT_OLD" ] && grep -q 'MX-REALITY' "$SHORTCUT_OLD" 2>/dev/null; then
-  rm -f "$SHORTCUT_OLD"
-fi
+# 旧快捷键 sb/reality 一并清（确认是本脚本装的才删）
+for old in "${SHORTCUT_OLD:-}" "${SHORTCUT_OLD2:-}" /usr/bin/sb; do
+  if [ -n "$old" ] && [ "$old" != "$SHORTCUT" ] \
+     && [ -f "$old" ] && grep -q 'MX-REALITY' "$old" 2>/dev/null; then
+    rm -f "$old"
+  fi
+done
 rm -rf "$CFG_DIR"
 
 # 证书：有域名方式才删节点域名那张（无域名不申请证书）
@@ -138,4 +141,4 @@ net.ipv4.tcp_wmem = 4096 65536 16777216" ]; then
   rm -f "$MX_SYSCTL_CONF"
 fi
 
-echo "MX-REALITY 已全部卸载干净：服务、sing-box 内核、伪装站、配置、sb 命令已删除。"
+echo "MX-REALITY 已全部卸载干净：服务、sing-box 内核、伪装站、配置、mx 命令已删除。"
